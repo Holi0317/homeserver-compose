@@ -1,0 +1,14 @@
+# Local dev daemons, restate POC (lab-vwd.4)
+[daemons.restate]
+run = "./node_modules/.bin/restate-server --base-dir .restate --no-logo"
+ready_http = "http://localhost:9070/health"
+retry = 3
+
+[daemons.worker]
+# tsx watch handles source reloads itself; pitchfork only supervises.
+run = "./node_modules/.bin/tsx watch src/worker.ts"
+dir = "."
+# The SDK serves HTTP/2 (h2c) only; plain curl sees an HTTP/0.9-like response.
+ready_cmd = "curl -fsS --http2-prior-knowledge -o /dev/null http://localhost:9080/health"
+depends = ["restate"]
+retry = 3

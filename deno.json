@@ -13,7 +13,8 @@
   },
   "exclude": [
     ".git/",
-    ".swamp/"
+    ".swamp/",
+    "src/"
   ],
   "lint": {
     "rules": {
