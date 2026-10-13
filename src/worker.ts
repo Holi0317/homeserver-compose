@@ -1,15 +1,16 @@
 import * as restate from "@restatedev/restate-sdk";
+import { appCaddy } from "./app/caddy/workflow.ts";
+import { caddyConfig } from "./resource/caddy/config.ts";
+import { podmanSecret } from "./resource/podman/secret.ts";
+import { systemdUnit } from "./resource/systemd/unit.ts";
+import { file } from "./resource/file.ts";
 
 /**
- * Minimal worker endpoint for the restate POC. Replace with real model
- * services (lab-vwd.1); kept deliberately small here so pitchfork's watch and
- * restart path has something binding to.
+ * Restate worker endpoint for the lab-vwd.1 spike. One kind object per
+ * resource type lives under src/resource/<domain>; per-app instance specs
+ * (pure data) live under src/app/<app>.
  */
-const smoke = restate.service({
-  name: "smoke",
-  handlers: {
-    ping: (ctx: restate.Context) => ctx.run(() => Promise.resolve("pong")),
-  },
+void restate.serve({
+  services: [caddyConfig, systemdUnit, podmanSecret, file, appCaddy],
+  port: 9080,
 });
-
-void restate.serve({ services: [smoke], port: 9080 });
