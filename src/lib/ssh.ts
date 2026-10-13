@@ -72,9 +72,21 @@ export interface RemoteRunResult {
   exitCode: number | null;
 }
 
+export interface ShellSpec {
+  /** POSIX shell executable invoked with `-c`; defaults to pinned `/bin/sh`. */
+  binary?: string;
+  /** Environment variables set for the command. */
+  env?: Readonly<Record<string, string>>;
+  /** Working directory for the command. */
+  cwd?: string;
+  /** Octal process mask, e.g. `027`. */
+  umask?: string;
+}
+
 interface ExecOptions {
   sudo?: boolean;
   timeoutSec?: number;
+  shell?: ShellSpec;
 }
 
 export class ExecFailure extends Error {
@@ -323,14 +335,60 @@ function executeOnConnection(
   });
 }
 
-/** Run one shell command remotely on athena. */
+function shellInvocation(command: string, shell: ShellSpec = {}): string {
+  const binary = shell.binary ?? "/bin/sh";
+  if (binary.length === 0) {
+    throw new TypeError("Shell binary must not be empty");
+  }
+
+  const environment = Object.entries(shell.env ?? {}).sort(([left], [right]) =>
+    left < right ? -1 : left > right ? 1 : 0,
+  );
+  for (const [name] of environment) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
+      throw new TypeError(`Invalid shell environment variable name: ${name}`);
+    }
+  }
+
+  const setup: string[] = [];
+  if (shell.cwd !== undefined) setup.push(`cd -- ${shlexQuote(shell.cwd)}`);
+  if (environment.length > 0) {
+    setup.push(
+      `export ${environment
+        .map(([name, value]) => `${name}=${shlexQuote(value)}`)
+        .join(" ")}`,
+    );
+  }
+  if (shell.umask !== undefined) {
+    if (
+      !/^[0-7]{1,4}$/.test(shell.umask) ||
+      Number.parseInt(shell.umask, 8) > 0o777
+    ) {
+      throw new TypeError(
+        "Shell umask must be an octal value from 0 through 0777",
+      );
+    }
+    setup.push(`umask ${shell.umask}`);
+  }
+
+  const script =
+    setup.length === 0
+      ? command
+      : command.length === 0
+        ? setup.join(" && ")
+        : `${setup.join(" && ")} && ${command}`;
+  return `${shlexQuote(binary)} -c ${shlexQuote(script)}`;
+}
+
+/** Run one command through an explicit shell; sudo wraps the shell process. */
 export async function exec(
   command: string,
-  { sudo = false, timeoutSec = 300 }: ExecOptions = {},
+  { sudo = false, timeoutSec = 300, shell }: ExecOptions = {},
 ): Promise<RemoteRunResult> {
-  const inner = sudo ? `sudo -n ${command}` : command;
+  const invocation = shellInvocation(command, shell);
+  const target = sudo ? `sudo -n ${invocation}` : invocation;
   return withConnection("athena", (connection) =>
-    executeOnConnection(connection, inner, timeoutSec, 16 * 1024 * 1024),
+    executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
   );
 }
 
@@ -375,13 +433,18 @@ export async function checkedExecLocal(
   return result;
 }
 
-/** Run a local shell prefix and send its stdout to a remote SSH command. */
+/** Run a local shell prefix and pipe its stdout through a remote ShellSpec. */
 export async function pipeIntoSsh(
   localPrefix: string,
   remoteCommand: string,
-  { sudo = false, timeoutSec = 120 } = {},
+  {
+    sudo = false,
+    timeoutSec = 120,
+    shell,
+  }: { sudo?: boolean; timeoutSec?: number; shell?: ShellSpec } = {},
 ): Promise<RemoteRunResult> {
-  const target = sudo ? `sudo -n ${remoteCommand}` : remoteCommand;
+  const invocation = shellInvocation(remoteCommand, shell);
+  const target = sudo ? `sudo -n ${invocation}` : invocation;
   return withConnection("athena", (connection) =>
     executeOnConnection(
       connection,

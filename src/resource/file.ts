@@ -93,8 +93,8 @@ export const file = restate.object({
         const inner =
           `mv -f ${shlexQuote(staging)} ${shlexQuote(path)} && ` +
           `chmod ${mode} ${shlexQuote(path)}`;
-        await checkedExec(sudo ? `sudo -n sh -c ${shlexQuote(inner)}` : inner, {
-          sudo: false,
+        await checkedExec(inner, {
+          sudo,
           timeoutSec: 120,
         });
         const digest = await remoteDigest(path, sudo);
