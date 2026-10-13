@@ -1,11 +1,7 @@
-import { execFile } from "node:child_process";
-import { rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { ATHENA_HOST, checkedExec, shlexQuote, SSH_BASE } from "../lib/ssh.ts";
+import { checkedExec, shlexQuote, writeSftpFile } from "../lib/ssh.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
  * swamp remote-ssh uploadFile activity. Object key = remote path.
@@ -62,25 +58,6 @@ async function remoteDigest(
   return result.stdout.trim().split(/\s+/)[0] ?? null;
 }
 
-/** scp a locally stage file to athena:/staging (mkdir dwarfs atomicity). */
-async function scpPush(
-  localPath: string,
-  remoteStaging: string,
-  timeoutSec = 120,
-): Promise<void> {
-  const { promise, resolve, reject } = Promise.withResolvers<void>();
-  execFile(
-    "scp",
-    [...SSH_BASE, localPath, `${ATHENA_HOST}:${remoteStaging}`],
-    { timeout: timeoutSec * 1000 },
-    (error) => {
-      if (error === undefined || error === null) resolve();
-      else reject(error);
-    },
-  );
-  await promise;
-}
-
 export const file = restate.object({
   name: "File",
   handlers: {
@@ -109,32 +86,22 @@ export const file = restate.object({
       }
 
       await ctx.run(async () => {
-        // Local staging -> scp -> sudo mv + chmod. mv -f / rm -f make the
-        // whole step retriable; the post-mv digest verify catches all else.
+        // SFTP stages content remotely before sudo mv + chmod. The post-mv
+        // digest check catches incomplete or otherwise corrupted uploads.
         const staging = `/tmp/lab-upload-${crypto.randomUUID().slice(0, 8)}`;
-        const localPath = join(tmpdir(), staging.split("/").pop() ?? "upload");
-        await rm(localPath, { force: true });
-        await writeFile(localPath, spec.content);
-        try {
-          await scpPush(localPath, staging);
-          const inner =
-            `mv -f ${shlexQuote(staging)} ${shlexQuote(path)} && ` +
-            `chmod ${mode} ${shlexQuote(path)}`;
-          await checkedExec(
-            sudo ? `sudo -n sh -c ${shlexQuote(inner)}` : inner,
-            {
-              sudo: false,
-              timeoutSec: 120,
-            },
+        await writeSftpFile(staging, spec.content);
+        const inner =
+          `mv -f ${shlexQuote(staging)} ${shlexQuote(path)} && ` +
+          `chmod ${mode} ${shlexQuote(path)}`;
+        await checkedExec(sudo ? `sudo -n sh -c ${shlexQuote(inner)}` : inner, {
+          sudo: false,
+          timeoutSec: 120,
+        });
+        const digest = await remoteDigest(path, sudo);
+        if (digest !== wanted) {
+          throw new Error(
+            `File ${path} digest after upload ${digest} does not match ${wanted}`,
           );
-          const digest = await remoteDigest(path, sudo);
-          if (digest !== wanted) {
-            throw new Error(
-              `File ${path} digest after upload ${digest} does not match ${wanted}`,
-            );
-          }
-        } finally {
-          await rm(localPath, { force: true });
         }
       });
       return { changed: true, digest: wanted };
