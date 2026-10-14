@@ -7,6 +7,7 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 export const network: SystemdUnitResource = {
   key: "ingress.network",
   spec: {
+    ssh: "athena",
     serviceUnit: "ingress-network.service",
     sudo: true,
     preventDestroy: true,

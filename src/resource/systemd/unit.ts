@@ -1,6 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { checkedExec, shlexQuote } from "../../lib/ssh.ts";
+import { checkedExec, shlexQuote, type TransportName } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
 
 /**
@@ -20,6 +20,7 @@ export interface SystemdUnitSpec {
   /** Full unit file content; undefined = content managed elsewhere, act only. */
   content?: string;
   /** systemctl target; default derives from the key per generator mapping. */
+  ssh?: TransportName;
   serviceUnit?: string;
   sudo?: boolean;
   /** Terraform-style guard honored by destroy; kind default = protected. */
@@ -82,6 +83,7 @@ export const systemdUnit = restate.object({
     ): Promise<UnitCheckResult> => {
       const existing = await ctx.run(() =>
         checkedExec(`cat ${shlexQuote(ctx.key)}`, {
+          ssh: spec.ssh,
           sudo: spec.sudo ?? false,
           okExitCodes: "any",
           timeoutSec: 60,
@@ -97,7 +99,12 @@ export const systemdUnit = restate.object({
             `systemctl show ${shlexQuote(serviceUnit)}`,
             "--property=LoadState,ActiveState,UnitFileState",
           ].join(" "),
-          { sudo: spec.sudo ?? false, okExitCodes: "any", timeoutSec: 60 },
+          {
+            ssh: spec.ssh,
+            sudo: spec.sudo ?? false,
+            okExitCodes: "any",
+            timeoutSec: 60,
+          },
         ),
       );
       let serviceState: UnitCheckResult["observed"]["serviceState"] = null;
@@ -136,6 +143,7 @@ export const systemdUnit = restate.object({
       if (spec.content !== undefined) {
         const outcome = await ctx.objectClient(file, ctx.key).apply({
           spec: {
+            ssh: spec.ssh,
             content: spec.content,
             sudo: spec.sudo,
           },
@@ -143,7 +151,10 @@ export const systemdUnit = restate.object({
         changed = outcome.changed;
       }
       await ctx.run(() =>
-        checkedExec("systemctl daemon-reload", { sudo: spec.sudo ?? true }),
+        checkedExec("systemctl daemon-reload", {
+          ssh: spec.ssh,
+          sudo: spec.sudo ?? true,
+        }),
       );
       if (action === undefined || (changed === false && !force)) {
         return { changed, action: null };
@@ -151,6 +162,7 @@ export const systemdUnit = restate.object({
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(ctx.key);
       await ctx.run(() =>
         checkedExec(`systemctl ${action} ${shlexQuote(serviceUnit)}`, {
+          ssh: spec.ssh,
           sudo: spec.sudo ?? true,
           timeoutSec: 600,
         }),
@@ -160,7 +172,11 @@ export const systemdUnit = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: { preventDestroy?: boolean; sudo?: boolean } = {},
+      opts: {
+        preventDestroy?: boolean;
+        ssh?: TransportName;
+        sudo?: boolean;
+      } = {},
     ): Promise<{ destroyed: boolean }> => {
       const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
@@ -170,14 +186,17 @@ export const systemdUnit = restate.object({
       const serviceUnit = serviceUnitFor(ctx.key);
       await ctx.run(() =>
         checkedExec(`systemctl disable --now ${shlexQuote(serviceUnit)}`, {
+          ssh: opts.ssh,
           sudo,
           okExitCodes: "any",
         }),
       );
       await ctx.run(() =>
-        checkedExec(`rm -f ${shlexQuote(ctx.key)}`, { sudo }),
+        checkedExec(`rm -f ${shlexQuote(ctx.key)}`, { ssh: opts.ssh, sudo }),
       );
-      await ctx.run(() => checkedExec("systemctl daemon-reload", { sudo }));
+      await ctx.run(() =>
+        checkedExec("systemctl daemon-reload", { ssh: opts.ssh, sudo }),
+      );
       return { destroyed: true };
     },
   },

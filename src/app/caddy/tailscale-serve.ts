@@ -7,6 +7,7 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 export const tailscaleServe: SystemdUnitResource = {
   key: "tailscale-serve.service",
   spec: {
+    ssh: "athena",
     sudo: true,
     preventDestroy: true,
     content: `[Unit]

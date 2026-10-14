@@ -9,6 +9,7 @@ import type { PodmanSecretResource } from "../../resource/podman/secret.ts";
 export const cloudflareSecret: PodmanSecretResource = {
   key: "cloudflare-api-token",
   spec: {
+    ssh: "athena",
     sudo: true,
     preventDestroy: true,
     opReference: "op://homelab/cloudflare.api-token/password",

@@ -29,11 +29,12 @@ Stack and decisions (POC = `lab-vwd.1`):
   - `restate`: `restate-server --base-dir .restate`
   - `worker`: `tsx watch src/worker.ts`, HTTP/2 (h2c) service endpoint on 9080
   - restate ingress :8080, admin + web UI :9070.
-- **SSH transport**: `ssh2` reuses the Tailscale SSH connection to Athena and
-  pins its ED25519 host key; file content is staged over SFTP before remote
-  `mv`/`chmod`. Remote commands use pinned `/bin/sh -c` by default; `ShellSpec`
-  can set the shell binary, environment, working directory, and octal umask.
-  With `sudo`, `sudo -n` wraps the selected shell invocation, not the raw command.
+- **SSH transport**: `ssh2` reuses the selected SSH connection and pins its
+  ED25519 host key. Resource specs select the transport with `ssh` (default
+  `athena`); file content is staged over SFTP before remote `mv`/`chmod`.
+  Remote commands use pinned `/bin/sh -c` by default; `ShellSpec` can set the
+  shell binary, environment, working directory, and octal umask. With `sudo`,
+  `sudo -n` wraps the selected shell invocation, not the raw command.
 - **State**: the restate journal and all durable state live under `.restate/`
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.

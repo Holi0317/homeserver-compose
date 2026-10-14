@@ -5,11 +5,13 @@ import {
   checkedExecLocal,
   pipeIntoSsh,
   shlexQuote,
+  type TransportName,
 } from "../../lib/ssh.ts";
 
 /**
  * Podman secret resource kind. Port of the swamp-era
- * @holi0317/podman/secret convergence. Object key = secret name on athena.
+ * @holi0317/podman/secret convergence. Object key = secret name on the
+ * remote host.
  *
  * Secret rule (design decision 2026-10-12): the op CLI lookup lives inside
  * the step that consumes the value, and the value must never appear in a
@@ -21,6 +23,7 @@ const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from 1Password
 export interface PodmanSecretSpec {
   /** 1Password reference resolved locally on the laptop via `op read`. */
   opReference: string;
+  ssh?: TransportName;
   sudo?: boolean;
   preventDestroy?: boolean;
 }
@@ -55,6 +58,7 @@ export const podmanSecret = restate.object({
       });
       const inspected = await ctx.run(() =>
         checkedExec(`podman secret inspect ${shlexQuote(ctx.key)}`, {
+          ssh: spec.ssh,
           sudo: spec.sudo ?? false,
           okExitCodes: "any",
         }),
@@ -99,7 +103,7 @@ export const podmanSecret = restate.object({
         pipeIntoSsh(
           `op read ${JSON.stringify(spec.opReference)} | tr -d '\\r\\n'`,
           `podman secret create --replace ${shlexQuote(ctx.key)} -`,
-          { sudo, timeoutSec: 120 },
+          { ssh: spec.ssh, sudo, timeoutSec: 120 },
         ).then(resolve, reject);
         return promise;
       });
@@ -113,7 +117,11 @@ export const podmanSecret = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: { preventDestroy?: boolean; sudo?: boolean } = {},
+      opts: {
+        preventDestroy?: boolean;
+        ssh?: TransportName;
+        sudo?: boolean;
+      } = {},
     ): Promise<{ destroyed: boolean }> => {
       const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
@@ -121,6 +129,7 @@ export const podmanSecret = restate.object({
       }
       await ctx.run(() =>
         checkedExec(`podman secret rm ${shlexQuote(ctx.key)}`, {
+          ssh: opts.ssh,
           sudo: opts.sudo ?? false,
           okExitCodes: "any",
         }),

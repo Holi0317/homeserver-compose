@@ -7,6 +7,7 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 export const dataDir: SystemdUnitResource = {
   key: "caddy-data-dir.service",
   spec: {
+    ssh: "athena",
     sudo: true,
     preventDestroy: true,
     content: `[Unit]

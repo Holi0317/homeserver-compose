@@ -26,7 +26,7 @@ export const TRANSPORTS = Object.freeze({
   }),
 });
 
-type TransportName = keyof typeof TRANSPORTS;
+export type TransportName = keyof typeof TRANSPORTS;
 type Transport = (typeof TRANSPORTS)[TransportName];
 
 export function transportFor(name: string): Transport {
@@ -84,6 +84,7 @@ export interface ShellSpec {
 }
 
 interface ExecOptions {
+  ssh?: TransportName;
   sudo?: boolean;
   timeoutSec?: number;
   shell?: ShellSpec;
@@ -383,11 +384,11 @@ function shellInvocation(command: string, shell: ShellSpec = {}): string {
 /** Run one command through an explicit shell; sudo wraps the shell process. */
 export async function exec(
   command: string,
-  { sudo = false, timeoutSec = 300, shell }: ExecOptions = {},
+  { ssh = "athena", sudo = false, timeoutSec = 300, shell }: ExecOptions = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(command, shell);
   const target = sudo ? `sudo -n ${invocation}` : invocation;
-  return withConnection("athena", (connection) =>
+  return withConnection(ssh, (connection) =>
     executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
   );
 }
@@ -438,14 +439,20 @@ export async function pipeIntoSsh(
   localPrefix: string,
   remoteCommand: string,
   {
+    ssh = "athena",
     sudo = false,
     timeoutSec = 120,
     shell,
-  }: { sudo?: boolean; timeoutSec?: number; shell?: ShellSpec } = {},
+  }: {
+    ssh?: TransportName;
+    sudo?: boolean;
+    timeoutSec?: number;
+    shell?: ShellSpec;
+  } = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(remoteCommand, shell);
   const target = sudo ? `sudo -n ${invocation}` : invocation;
-  return withConnection("athena", (connection) =>
+  return withConnection(ssh, (connection) =>
     executeOnConnection(
       connection,
       target,
@@ -512,10 +519,13 @@ function writeSftpOnce(
 export async function writeSftpFile(
   remotePath: string,
   content: string,
-  { timeoutSec = 120 }: { timeoutSec?: number } = {},
+  {
+    ssh = "athena",
+    timeoutSec = 120,
+  }: { ssh?: TransportName; timeoutSec?: number } = {},
 ): Promise<void> {
   const data = Buffer.from(content, "utf8");
-  await withConnection("athena", (connection) =>
+  await withConnection(ssh, (connection) =>
     writeSftpOnce(connection, remotePath, data, timeoutSec),
   );
 }

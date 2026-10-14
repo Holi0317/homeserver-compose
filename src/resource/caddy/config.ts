@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import type { z } from "zod";
-import { checkedExec, shlexQuote } from "../../lib/ssh.ts";
+import { checkedExec, shlexQuote, type TransportName } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
 import { InventorySchema, type RenderedConfigSchema } from "./schema.ts";
 import { renderInventory } from "./render.ts";
@@ -27,6 +27,7 @@ export interface CaddyConfigSpec {
   inventory: z.input<typeof InventorySchema>;
   dynamicDns?: DynamicDnsShape;
   configDirectory: string;
+  ssh?: TransportName;
   caddyImage: string;
   serviceName: string;
   sudo: boolean;
@@ -103,12 +104,14 @@ export const caddyConfig = restate.object({
       const activePath = `${spec.configDirectory}/caddy.json`;
       const remote = await ctx.run(() =>
         checkedExec(`sha256sum ${shlexQuote(activePath)}`, {
+          ssh: spec.ssh,
           sudo: spec.sudo,
           okExitCodes: "any",
         }),
       );
       const state = await ctx.run(() =>
         checkedExec(`systemctl show ${svc} --property=LoadState --value`, {
+          ssh: spec.ssh,
           sudo: spec.sudo,
           okExitCodes: "any",
         }),
@@ -158,6 +161,7 @@ export const caddyConfig = restate.object({
 
       const loadState = await ctx.run(() =>
         checkedExec(`systemctl show ${svc} --property=LoadState --value`, {
+          ssh: spec.ssh,
           sudo: spec.sudo,
           okExitCodes: "any",
         }),
@@ -172,11 +176,16 @@ export const caddyConfig = restate.object({
         await ctx.run(() =>
           checkedExec(
             `install -d -o 0 -g 1000 -m 0750 ${shlexQuote(configDir)}`,
-            { sudo: spec.sudo },
+            { ssh: spec.ssh, sudo: spec.sudo },
           ),
         );
         await ctx.objectClient(file, candidatePath).apply({
-          spec: { content: json, sudo: spec.sudo, mode: "0644" },
+          spec: {
+            ssh: spec.ssh,
+            content: json,
+            sudo: spec.sudo,
+            mode: "0644",
+          },
         });
 
         const validate = await ctx.run(() =>
@@ -197,17 +206,23 @@ export const caddyConfig = restate.object({
             ]
               .map(shlexQuote)
               .join(" "),
-            { sudo: spec.sudo, timeoutSec: 300, okExitCodes: "any" },
+            {
+              ssh: spec.ssh,
+              sudo: spec.sudo,
+              timeoutSec: 300,
+              okExitCodes: "any",
+            },
           ),
         );
         if (validate.exitCode !== 0) {
           throw new TerminalError(
-            `Athena rejected the Caddy candidate:\n${validate.stderr}`,
+            `Remote host rejected the Caddy candidate:\n${validate.stderr}`,
           );
         }
 
         const previousState = await ctx.run(() =>
           checkedExec(`test -f ${shlexQuote(activePath)}`, {
+            ssh: spec.ssh,
             sudo: spec.sudo,
             okExitCodes: [0, 1],
           }),
@@ -218,12 +233,13 @@ export const caddyConfig = restate.object({
             hadPrevious
               ? `cp -f ${shlexQuote(activePath)} ${shlexQuote(previousPath)}`
               : `rm -f ${shlexQuote(previousPath)}`,
-            { sudo: spec.sudo },
+            { ssh: spec.ssh, sudo: spec.sudo },
           ),
         );
 
         await ctx.run(() =>
           checkedExec(`mv -f ${qCandidate} ${shlexQuote(activePath)}`, {
+            ssh: spec.ssh,
             sudo: spec.sudo,
           }),
         );
@@ -231,12 +247,16 @@ export const caddyConfig = restate.object({
 
         if (serviceAvailable) {
           await ctx.run(() =>
-            checkedExec(`systemctl reload ${svc}`, { sudo: spec.sudo }),
+            checkedExec(`systemctl reload ${svc}`, {
+              ssh: spec.ssh,
+              sudo: spec.sudo,
+            }),
           );
         }
 
         const digestResult = await ctx.run(() =>
           checkedExec(`sha256sum ${shlexQuote(activePath)}`, {
+            ssh: spec.ssh,
             sudo: spec.sudo,
           }),
         );
@@ -265,11 +285,12 @@ export const caddyConfig = restate.object({
             : `rm -f ${shlexQuote(activePath)}`;
           try {
             await ctx.run(() =>
-              checkedExec(rollbackCommand, { sudo: spec.sudo }),
+              checkedExec(rollbackCommand, { ssh: spec.ssh, sudo: spec.sudo }),
             );
             if (serviceAvailable) {
               await ctx.run(() =>
                 checkedExec(`systemctl reload ${svc}`, {
+                  ssh: spec.ssh,
                   sudo: spec.sudo,
                   okExitCodes: "any",
                 }),
@@ -286,6 +307,7 @@ export const caddyConfig = restate.object({
         try {
           await ctx.run(() =>
             checkedExec(`rm -f ${qCandidate}`, {
+              ssh: spec.ssh,
               sudo: spec.sudo,
               okExitCodes: "any",
             }),
@@ -301,8 +323,9 @@ export const caddyConfig = restate.object({
       ctx: restate.ObjectContext,
       opts: {
         configDirectory: string;
-        sudo?: boolean;
         preventDestroy?: boolean;
+        ssh?: TransportName;
+        sudo?: boolean;
       },
     ): Promise<{ destroyed: boolean; restoredPrevious: boolean }> => {
       const prevent = opts?.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
@@ -316,6 +339,7 @@ export const caddyConfig = restate.object({
       const previousPath = `${opts.configDirectory}/caddy.json.previous`;
       const hadPrevious = await ctx.run(() =>
         checkedExec(`test -f ${shlexQuote(previousPath)}`, {
+          ssh: opts.ssh,
           sudo,
           okExitCodes: [0, 1],
         }),
@@ -325,7 +349,7 @@ export const caddyConfig = restate.object({
           hadPrevious.exitCode === 0
             ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
             : `rm -f ${shlexQuote(activePath)}`,
-          { sudo },
+          { ssh: opts.ssh, sudo },
         ),
       );
       return { destroyed: true, restoredPrevious: hadPrevious.exitCode === 0 };
