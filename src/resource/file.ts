@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
+import * as z from "zod";
+import { modelSpecInput, parseModelInput } from "../lib/model.ts";
 import {
   checkedExec,
   shlexQuote,
+  TransportNameSchema,
   writeSftpFile,
   type TransportName,
 } from "../lib/ssh.ts";
@@ -17,15 +20,18 @@ import {
 
 const PREVENT_DESTROY_DEFAULT = false;
 
-export interface FileSpec {
+export const FileSpecSchema = z.strictObject({
   /** Exact desired content. */
-  content: string;
-  ssh?: TransportName;
-  sudo?: boolean;
-  mode?: string;
+  content: z.string(),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+  mode: z.string().optional(),
   /** Terraform-style guard honored by destroy; instance may raise it. */
-  preventDestroy?: boolean;
-}
+  preventDestroy: z.boolean().optional(),
+});
+
+export type FileSpec = z.input<typeof FileSpecSchema>;
+const FileSpecInputSchema = modelSpecInput(FileSpecSchema);
 
 export interface FileCheckResult {
   converged: boolean;
@@ -37,11 +43,13 @@ export interface FileApplyResult {
   digest: string;
 }
 
-export interface DestroyOptions {
-  preventDestroy?: boolean;
-  ssh?: TransportName;
-  sudo?: boolean;
-}
+const DestroyOptionsSchema = z.strictObject({
+  preventDestroy: z.boolean().optional(),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+});
+
+export type DestroyOptions = z.input<typeof DestroyOptionsSchema>;
 
 export interface FileResource {
   key: string;
@@ -72,8 +80,9 @@ export const file = restate.object({
   handlers: {
     check: async (
       ctx: restate.ObjectContext,
-      spec: FileSpec,
+      input: z.input<typeof FileSpecInputSchema>,
     ): Promise<FileCheckResult> => {
+      const { spec } = parseModelInput(FileSpecInputSchema, input);
       const observed = await ctx.run(() =>
         remoteDigest(ctx.key, spec.sudo ?? false, spec.ssh),
       );
@@ -83,8 +92,9 @@ export const file = restate.object({
 
     apply: async (
       ctx: restate.ObjectContext,
-      { spec }: { spec: FileSpec },
+      input: z.input<typeof FileSpecInputSchema>,
     ): Promise<FileApplyResult> => {
+      const { spec } = parseModelInput(FileSpecInputSchema, input);
       const sudo = spec.sudo ?? false;
       const mode = spec.mode ?? "0644";
       const path = ctx.key;
@@ -119,8 +129,9 @@ export const file = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: DestroyOptions = {},
+      input: z.input<typeof DestroyOptionsSchema> = {},
     ): Promise<{ destroyed: boolean }> => {
+      const opts = parseModelInput(DestroyOptionsSchema, input);
       const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${ctx.key}`);

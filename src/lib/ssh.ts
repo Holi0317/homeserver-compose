@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import * as z from "zod";
 import {
   Client,
   type ClientChannel,
@@ -27,6 +28,12 @@ export const TRANSPORTS = Object.freeze({
 });
 
 export type TransportName = keyof typeof TRANSPORTS;
+
+export const TransportNameSchema = z.custom<TransportName>(
+  (value): value is TransportName =>
+    typeof value === "string" && Object.hasOwn(TRANSPORTS, value),
+  "Unknown SSH transport",
+);
 type Transport = (typeof TRANSPORTS)[TransportName];
 
 export function transportFor(name: string): Transport {

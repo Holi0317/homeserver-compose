@@ -1,4 +1,5 @@
 import * as restate from "@restatedev/restate-sdk";
+import { durableGate } from "../../lib/human-gate.ts";
 import { systemdUnit } from "../../resource/systemd/unit.ts";
 import { caddyConfig } from "../../resource/caddy/config.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
@@ -11,6 +12,8 @@ import { configDir } from "./config-dir.ts";
 import { container } from "./container.ts";
 import { tailscaleServe } from "./tailscale-serve.ts";
 import { ingressConfig } from "./config.ts";
+
+const appCaddyGate = durableGate("apply-confirmed");
 
 export interface RunInput {
   /**
@@ -77,7 +80,7 @@ export const appCaddy = restate.workflow({
       await unit(ctx, imageBuild).apply({ force: true, action: "restart" });
 
       // Human gate (Tailscale re-auth stand-in).
-      await ctx.promise<never>("apply-confirmed").get();
+      await appCaddyGate.wait(ctx);
 
       // Config write + reload chain.
       const config = ctx.objectClient(caddyConfig, ingressConfig.key);
@@ -100,7 +103,7 @@ export const appCaddy = restate.workflow({
 
     /** Resolve the human gate (called manually over HTTP ingress). */
     confirm: async (ctx: restate.WorkflowSharedContext) => {
-      await ctx.promise<never>("apply-confirmed").resolve();
+      await appCaddyGate.resolve(ctx);
       return { resolved: true };
     },
   },

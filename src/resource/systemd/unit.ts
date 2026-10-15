@@ -1,6 +1,8 @@
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
-import { checkedExec, shlexQuote, type TransportName } from "../../lib/ssh.ts";
+import * as z from "zod";
+import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
 
 /**
@@ -16,19 +18,32 @@ import { file } from "../file.ts";
 
 const PREVENT_DESTROY_DEFAULT = true;
 
-export interface SystemdUnitSpec {
+export const SystemdUnitSpecSchema = z.strictObject({
   /** Full unit file content; undefined = content managed elsewhere, act only. */
-  content?: string;
+  content: z.string().optional(),
   /** systemctl target; default derives from the key per generator mapping. */
-  ssh?: TransportName;
-  serviceUnit?: string;
-  sudo?: boolean;
+  ssh: TransportNameSchema.optional(),
+  serviceUnit: z.string().optional(),
+  sudo: z.boolean().optional(),
   /** Terraform-style guard honored by destroy; kind default = protected. */
-  preventDestroy?: boolean;
-}
+  preventDestroy: z.boolean().optional(),
+});
+
+export type SystemdUnitSpec = z.input<typeof SystemdUnitSpecSchema>;
+const SystemdUnitInputSchema = modelSpecInput(SystemdUnitSpecSchema);
+const UnitActionSchema = z.enum(["start", "restart", "reload"]);
+const SystemdUnitApplyInputSchema = SystemdUnitInputSchema.extend({
+  action: UnitActionSchema.optional(),
+  force: z.boolean().optional(),
+});
+const SystemdUnitDestroyInputSchema = z.strictObject({
+  preventDestroy: z.boolean().optional(),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+});
 
 export interface UnitProcess {
-  action?: "start" | "restart" | "reload";
+  action?: z.infer<typeof UnitActionSchema>;
   force?: boolean;
 }
 
@@ -79,8 +94,9 @@ export const systemdUnit = restate.object({
   handlers: {
     check: async (
       ctx: restate.ObjectContext,
-      spec: SystemdUnitSpec,
+      input: z.input<typeof SystemdUnitInputSchema>,
     ): Promise<UnitCheckResult> => {
+      const { spec } = parseModelInput(SystemdUnitInputSchema, input);
       const existing = await ctx.run(() =>
         checkedExec(`cat ${shlexQuote(ctx.key)}`, {
           ssh: spec.ssh,
@@ -129,16 +145,12 @@ export const systemdUnit = restate.object({
 
     apply: async (
       ctx: restate.ObjectContext,
-      {
-        spec,
-        action,
-        force,
-      }: {
-        spec: SystemdUnitSpec;
-        action?: UnitProcess["action"];
-        force?: boolean;
-      },
+      input: z.input<typeof SystemdUnitApplyInputSchema>,
     ): Promise<UnitApplyResult> => {
+      const { spec, action, force } = parseModelInput(
+        SystemdUnitApplyInputSchema,
+        input,
+      );
       let changed = false;
       if (spec.content !== undefined) {
         const outcome = await ctx.objectClient(file, ctx.key).apply({
@@ -172,12 +184,9 @@ export const systemdUnit = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: {
-        preventDestroy?: boolean;
-        ssh?: TransportName;
-        sudo?: boolean;
-      } = {},
+      input: z.input<typeof SystemdUnitDestroyInputSchema> = {},
     ): Promise<{ destroyed: boolean }> => {
+      const opts = parseModelInput(SystemdUnitDestroyInputSchema, input);
       const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${ctx.key}`);

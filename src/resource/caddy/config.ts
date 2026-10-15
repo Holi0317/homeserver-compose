@@ -1,10 +1,15 @@
 import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
-import type { z } from "zod";
-import { checkedExec, shlexQuote, type TransportName } from "../../lib/ssh.ts";
+import * as z from "zod";
+import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
-import { InventorySchema, type RenderedConfigSchema } from "./schema.ts";
+import {
+  ConfigGlobalArgumentsSchema,
+  InventorySchema,
+  type RenderedConfigSchema,
+} from "./schema.ts";
 import { renderInventory } from "./render.ts";
 
 /**
@@ -15,25 +20,23 @@ import { renderInventory } from "./render.ts";
  * swamp renderer exactly (sorted sites/routes/headers -> stable digest).
  */
 
-interface DynamicDnsShape {
-  tokenEnv: string;
-  domains: Record<string, string[]>;
-  checkInterval: string;
-  ttl: string;
-  versions: { ipv4: boolean; ipv6: boolean };
-}
+export const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
+  remote: true,
+  timeoutSeconds: true,
+}).extend({
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean(),
+  preventDestroy: z.boolean().optional(),
+});
 
-export interface CaddyConfigSpec {
-  inventory: z.input<typeof InventorySchema>;
-  dynamicDns?: DynamicDnsShape;
-  configDirectory: string;
-  ssh?: TransportName;
-  caddyImage: string;
-  serviceName: string;
-  sudo: boolean;
-  /** Terraform-style guard honored by destroy; kind default = protected. */
-  preventDestroy?: boolean;
-}
+export type CaddyConfigSpec = z.input<typeof CaddyConfigSpecSchema>;
+const CaddySpecInputSchema = modelSpecInput(CaddyConfigSpecSchema);
+const CaddyDestroyInputSchema = z.strictObject({
+  configDirectory: z.string().min(1),
+  preventDestroy: z.boolean().optional(),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+});
 
 export interface CaddyRenderResult {
   digest: string;
@@ -73,8 +76,9 @@ export const caddyConfig = restate.object({
   handlers: {
     render: async (
       ctx: restate.ObjectContext,
-      { spec }: { spec: CaddyConfigSpec },
+      input: z.input<typeof CaddySpecInputSchema>,
     ): Promise<CaddyRenderResult> => {
+      const { spec } = parseModelInput(CaddySpecInputSchema, input);
       // Journal-safety: the render/digest pipeline is pure code, but it must
       // run inside ctx.run so replays reuse journaled outputs. Without this,
       // editing the renderer (or zod types) mid-flight diverges every replay.
@@ -97,8 +101,9 @@ export const caddyConfig = restate.object({
 
     check: async (
       ctx: restate.ObjectContext,
-      { spec }: { spec: CaddyConfigSpec },
+      input: z.input<typeof CaddySpecInputSchema>,
     ): Promise<CaddyCheckResult> => {
+      const { spec } = parseModelInput(CaddySpecInputSchema, input);
       const current = await ctx.get<RenderedConfig>("config/current");
       const svc = shlexQuote(spec.serviceName);
       const activePath = `${spec.configDirectory}/caddy.json`;
@@ -138,8 +143,9 @@ export const caddyConfig = restate.object({
 
     apply: async (
       ctx: restate.ObjectContext,
-      { spec }: { spec: CaddyConfigSpec },
+      input: z.input<typeof CaddySpecInputSchema>,
     ): Promise<CaddyDeployStatus> => {
+      const { spec } = parseModelInput(CaddySpecInputSchema, input);
       const current = await ctx.get<RenderedConfig>("config/current");
       if (
         current === null ||
@@ -321,14 +327,10 @@ export const caddyConfig = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: {
-        configDirectory: string;
-        preventDestroy?: boolean;
-        ssh?: TransportName;
-        sudo?: boolean;
-      },
+      input: z.input<typeof CaddyDestroyInputSchema>,
     ): Promise<{ destroyed: boolean; restoredPrevious: boolean }> => {
-      const prevent = opts?.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
+      const opts = parseModelInput(CaddyDestroyInputSchema, input);
+      const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
         throw new TerminalError(
           `destroy prevented for ${ctx.key} (public ingress config)`,

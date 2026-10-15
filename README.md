@@ -39,17 +39,23 @@ Stack and decisions (POC = `lab-vwd.1`):
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.
 - **Dropped from swamp scope**: scheduled workflows and reports. Observability
-  is restate's admin UI/logs. TypeScript services keep the swamp model shape
-  (zod-typed, idempotent `check`/`apply`).
-- **Secrets rule**: 1Password (`op` CLI) lookups must happen inside the same
-  `ctx.run` step that consumes them. `ctx.run` outputs are journaled to
-  `.restate/`, so secrets must never be a run step's return value.
-
-Everyday commands:
+  is Restate's admin UI/logs.
+- **Model services**: each resource kind is an explicit Restate virtual object;
+  instances are keyed by resource identity and retain state in object KV.
+  `check` and `apply` use a strict Zod `{ spec, ...options }` input envelope.
+  Composable schema helpers keep the model-specific handlers explicit rather
+  than hiding them behind a generic service factory.
+  Input parsing avoids journaling a second copy of specs; derived mutable output,
+  such as rendered config, stays inside `ctx.run` for replay safety.
+- **Activities and gates**: `src/lib/ssh.ts` owns the shared SSH transport;
+  remote work runs inside `ctx.run`. `src/lib/human-gate.ts` pairs durable
+  promise wait/resolve calls.
+- **Secrets**: `op read` values are streamed into their consuming activity.
+  Never return secret values from `ctx.run`; journal only non-secret results.
 
 ```sh
 mise install                      # tool toolchain
 pnpm install                      # deps incl. restate binaries
 pitchfork start restate worker    # start local control plane
-pnpm typecheck && pnpm lint && pnpm format:check
+pnpm test && pnpm typecheck && pnpm lint && pnpm format:check
 ```

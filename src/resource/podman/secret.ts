@@ -1,12 +1,9 @@
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
-import {
-  checkedExec,
-  checkedExecLocal,
-  pipeIntoSsh,
-  shlexQuote,
-  type TransportName,
-} from "../../lib/ssh.ts";
+import * as z from "zod";
+import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { pipeOpSecretIntoSsh, verifyOpReference } from "../../lib/secrets.ts";
+import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 
 /**
  * Podman secret resource kind. Port of the swamp-era
@@ -20,13 +17,21 @@ import {
 
 const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from 1Password
 
-export interface PodmanSecretSpec {
+export const PodmanSecretSpecSchema = z.strictObject({
   /** 1Password reference resolved locally on the laptop via `op read`. */
-  opReference: string;
-  ssh?: TransportName;
-  sudo?: boolean;
-  preventDestroy?: boolean;
-}
+  opReference: z.string().min(1),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+  preventDestroy: z.boolean().optional(),
+});
+
+export type PodmanSecretSpec = z.input<typeof PodmanSecretSpecSchema>;
+const PodmanSecretInputSchema = modelSpecInput(PodmanSecretSpecSchema);
+const PodmanSecretDestroyInputSchema = z.strictObject({
+  preventDestroy: z.boolean().optional(),
+  ssh: TransportNameSchema.optional(),
+  sudo: z.boolean().optional(),
+});
 
 export interface PodmanSecretCheckResult {
   converged: boolean;
@@ -47,15 +52,10 @@ export const podmanSecret = restate.object({
   handlers: {
     check: async (
       ctx: restate.ObjectContext,
-      spec: PodmanSecretSpec,
+      input: z.input<typeof PodmanSecretInputSchema>,
     ): Promise<PodmanSecretCheckResult> => {
-      await ctx.run(async () => {
-        const resolved = await checkedExecLocal(
-          `op read ${JSON.stringify(spec.opReference)} >/dev/null`,
-          { timeoutSec: 60 },
-        );
-        return resolved.exitCode === 0;
-      });
+      const { spec } = parseModelInput(PodmanSecretInputSchema, input);
+      await verifyOpReference(ctx, spec.opReference);
       const inspected = await ctx.run(() =>
         checkedExec(`podman secret inspect ${shlexQuote(ctx.key)}`, {
           ssh: spec.ssh,
@@ -75,38 +75,19 @@ export const podmanSecret = restate.object({
 
     apply: async (
       ctx: restate.ObjectContext,
-      { spec }: { spec: PodmanSecretSpec },
+      input: z.input<typeof PodmanSecretInputSchema>,
     ): Promise<PodmanSecretApplyResult> => {
+      const { spec } = parseModelInput(PodmanSecretInputSchema, input);
       const sudo = spec.sudo ?? false;
-      const resolved = await ctx.run(async () => {
-        const result = await checkedExecLocal(
-          `op read ${JSON.stringify(spec.opReference)} >/dev/null`,
-          { timeoutSec: 60 },
-        );
-        return result.exitCode === 0;
-      });
-      if (!resolved) {
-        throw new Error(
-          `1Password reference ${spec.opReference} did not resolve`,
-        );
-      }
+      await verifyOpReference(ctx, spec.opReference);
 
-      const secretId = await ctx.run(async () => {
-        const { promise, resolve, reject } = Promise.withResolvers<{
-          exitCode: number | null;
-          stdout: string;
-          stderr: string;
-        }>();
-        // tr strips CR/LF from the op output: the bare pipe created a secret
-        // with a trailing newline and Caddy's dynamic-dns module rejected the
-        // token during config validate (caught live on e2e-2).
-        pipeIntoSsh(
-          `op read ${JSON.stringify(spec.opReference)} | tr -d '\\r\\n'`,
-          `podman secret create --replace ${shlexQuote(ctx.key)} -`,
-          { ssh: spec.ssh, sudo, timeoutSec: 120 },
-        ).then(resolve, reject);
-        return promise;
-      });
+      // Keep op's value in the pipe; only Podman's non-secret ID is returned.
+      const secretId = await pipeOpSecretIntoSsh(
+        ctx,
+        spec.opReference,
+        `podman secret create --replace ${shlexQuote(ctx.key)} -`,
+        { ssh: spec.ssh, sudo, timeoutSec: 120 },
+      );
       if (secretId.exitCode !== 0 || secretId.stdout.trim() === "") {
         throw new Error(
           `podman secret create --replace failed: ${secretId.stderr.trim()}`,
@@ -117,12 +98,9 @@ export const podmanSecret = restate.object({
 
     destroy: async (
       ctx: restate.ObjectContext,
-      opts: {
-        preventDestroy?: boolean;
-        ssh?: TransportName;
-        sudo?: boolean;
-      } = {},
+      input: z.input<typeof PodmanSecretDestroyInputSchema> = {},
     ): Promise<{ destroyed: boolean }> => {
+      const opts = parseModelInput(PodmanSecretDestroyInputSchema, input);
       const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${ctx.key}`);
