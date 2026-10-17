@@ -7,12 +7,13 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "tsx --test src/lib/model.test.ts",
+    "test": "tsx --test src/lib/model.test.ts src/cli.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "lab": "tsx bin/lab.ts"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",

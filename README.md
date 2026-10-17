@@ -59,3 +59,22 @@ pnpm install                      # deps incl. restate binaries
 pitchfork start restate worker    # start local control plane
 pnpm test && pnpm typecheck && pnpm lint && pnpm format:check
 ```
+
+## Restate CLI
+
+Use the TypeScript CLI to invoke migrated Restate model handlers and workflows,
+and inspect invocation status:
+
+```sh
+pnpm lab --help
+pnpm lab model File /etc/example.conf check --input-file ./file-spec.json
+pnpm lab workflow AppCaddy caddy-deploy-20261016 --input '{"restartContainer":false}'
+pnpm lab runs
+pnpm lab status <invocation-id>
+```
+
+Workflow `run` handlers are submitted asynchronously by default and return an
+invocation ID; use `--wait` to wait for a result. A workflow ID is single-use.
+Model `check` handlers are read-only convergence checks; the CLI does not
+generate an apply plan. Set `LAB_INGRESS_URL` and `LAB_ADMIN_URL` to override
+the local Restate endpoints.
