@@ -5,6 +5,7 @@ uv = "latest"
 "github:gastownhall/beads" = "latest"
 node = "lts"
 pnpm = "latest"
+pitchfork = "latest"
 
 [settings]
 lockfile = true
