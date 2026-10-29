@@ -1,7 +1,6 @@
-import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { defineModel } from "../../lib/model.ts";
 import { pipeOpSecretIntoSsh, verifyOpReference } from "../../lib/secrets.ts";
 import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 
@@ -26,12 +25,6 @@ export const PodmanSecretSpecSchema = z.strictObject({
 });
 
 export type PodmanSecretSpec = z.input<typeof PodmanSecretSpecSchema>;
-const PodmanSecretInputSchema = modelSpecInput(PodmanSecretSpecSchema);
-const PodmanSecretDestroyInputSchema = z.strictObject({
-  preventDestroy: z.boolean().optional(),
-  ssh: TransportNameSchema.optional(),
-  sudo: z.boolean().optional(),
-});
 
 export interface PodmanSecretCheckResult {
   converged: boolean;
@@ -47,17 +40,15 @@ export interface PodmanSecretResource {
   spec: PodmanSecretSpec;
 }
 
-export const podmanSecret = restate.object({
+export const podmanSecret = defineModel({
   name: "PodmanSecret",
-  handlers: {
-    check: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof PodmanSecretInputSchema>,
-    ): Promise<PodmanSecretCheckResult> => {
-      const { spec } = parseModelInput(PodmanSecretInputSchema, input);
+  spec: PodmanSecretSpecSchema,
+
+  check: {
+    handler: async ({ ctx, key, spec }): Promise<PodmanSecretCheckResult> => {
       await verifyOpReference(ctx, spec.opReference);
       const inspected = await ctx.run(() =>
-        checkedExec(`podman secret inspect ${shlexQuote(ctx.key)}`, {
+        checkedExec(`podman secret inspect ${shlexQuote(key)}`, {
           ssh: spec.ssh,
           sudo: spec.sudo ?? false,
           okExitCodes: "any",
@@ -72,12 +63,10 @@ export const podmanSecret = restate.object({
         },
       };
     },
+  },
 
-    apply: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof PodmanSecretInputSchema>,
-    ): Promise<PodmanSecretApplyResult> => {
-      const { spec } = parseModelInput(PodmanSecretInputSchema, input);
+  apply: {
+    handler: async ({ ctx, key, spec }): Promise<PodmanSecretApplyResult> => {
       const sudo = spec.sudo ?? false;
       await verifyOpReference(ctx, spec.opReference);
 
@@ -85,7 +74,7 @@ export const podmanSecret = restate.object({
       const secretId = await pipeOpSecretIntoSsh(
         ctx,
         spec.opReference,
-        `podman secret create --replace ${shlexQuote(ctx.key)} -`,
+        `podman secret create --replace ${shlexQuote(key)} -`,
         { ssh: spec.ssh, sudo, timeoutSec: 120 },
       );
       if (secretId.exitCode !== 0 || secretId.stdout.trim() === "") {
@@ -95,20 +84,18 @@ export const podmanSecret = restate.object({
       }
       return { secretId: secretId.stdout.trim() };
     },
+  },
 
-    destroy: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof PodmanSecretDestroyInputSchema> = {},
-    ): Promise<{ destroyed: boolean }> => {
-      const opts = parseModelInput(PodmanSecretDestroyInputSchema, input);
-      const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
+  destroy: {
+    handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
+      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
-        throw new TerminalError(`destroy prevented for ${ctx.key}`);
+        throw new TerminalError(`destroy prevented for ${key}`);
       }
       await ctx.run(() =>
-        checkedExec(`podman secret rm ${shlexQuote(ctx.key)}`, {
-          ssh: opts.ssh,
-          sudo: opts.sudo ?? false,
+        checkedExec(`podman secret rm ${shlexQuote(key)}`, {
+          ssh: spec.ssh,
+          sudo: spec.sudo ?? false,
           okExitCodes: "any",
         }),
       );

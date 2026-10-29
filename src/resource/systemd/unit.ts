@@ -1,7 +1,6 @@
-import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { defineModel } from "../../lib/model.ts";
 import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
 
@@ -30,16 +29,10 @@ export const SystemdUnitSpecSchema = z.strictObject({
 });
 
 export type SystemdUnitSpec = z.input<typeof SystemdUnitSpecSchema>;
-const SystemdUnitInputSchema = modelSpecInput(SystemdUnitSpecSchema);
 const UnitActionSchema = z.enum(["start", "restart", "reload"]);
-const SystemdUnitApplyInputSchema = SystemdUnitInputSchema.extend({
+const UnitApplyArgsSchema = z.strictObject({
   action: UnitActionSchema.optional(),
   force: z.boolean().optional(),
-});
-const SystemdUnitDestroyInputSchema = z.strictObject({
-  preventDestroy: z.boolean().optional(),
-  ssh: TransportNameSchema.optional(),
-  sudo: z.boolean().optional(),
 });
 
 export interface UnitProcess {
@@ -89,16 +82,14 @@ export function serviceUnitFor(unitPath: string): string {
   return `${stem}-${ext}.service`;
 }
 
-export const systemdUnit = restate.object({
+export const systemdUnit = defineModel({
   name: "SystemdUnit",
-  handlers: {
-    check: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof SystemdUnitInputSchema>,
-    ): Promise<UnitCheckResult> => {
-      const { spec } = parseModelInput(SystemdUnitInputSchema, input);
+  spec: SystemdUnitSpecSchema,
+
+  check: {
+    handler: async ({ ctx, key, spec }): Promise<UnitCheckResult> => {
       const existing = await ctx.run(() =>
-        checkedExec(`cat ${shlexQuote(ctx.key)}`, {
+        checkedExec(`cat ${shlexQuote(key)}`, {
           ssh: spec.ssh,
           sudo: spec.sudo ?? false,
           okExitCodes: "any",
@@ -108,7 +99,7 @@ export const systemdUnit = restate.object({
       const present = existing.exitCode === 0;
       const contentMatch = present && existing.stdout === spec.content;
 
-      const serviceUnit = spec.serviceUnit ?? serviceUnitFor(ctx.key);
+      const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
       const show = await ctx.run(() =>
         checkedExec(
           [
@@ -142,18 +133,15 @@ export const systemdUnit = restate.object({
         observed: { present, contentMatch, serviceState },
       };
     },
+  },
 
-    apply: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof SystemdUnitApplyInputSchema>,
-    ): Promise<UnitApplyResult> => {
-      const { spec, action, force } = parseModelInput(
-        SystemdUnitApplyInputSchema,
-        input,
-      );
+  apply: {
+    args: UnitApplyArgsSchema,
+    handler: async ({ ctx, key, spec, args }): Promise<UnitApplyResult> => {
+      const { action, force } = args;
       let changed = false;
       if (spec.content !== undefined) {
-        const outcome = await ctx.objectClient(file, ctx.key).apply({
+        const outcome = await ctx.objectClient(file, key).apply({
           spec: {
             ssh: spec.ssh,
             content: spec.content,
@@ -171,7 +159,7 @@ export const systemdUnit = restate.object({
       if (action === undefined || (changed === false && !force)) {
         return { changed, action: null };
       }
-      const serviceUnit = spec.serviceUnit ?? serviceUnitFor(ctx.key);
+      const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
       await ctx.run(() =>
         checkedExec(`systemctl ${action} ${shlexQuote(serviceUnit)}`, {
           ssh: spec.ssh,
@@ -181,30 +169,28 @@ export const systemdUnit = restate.object({
       );
       return { changed, action };
     },
+  },
 
-    destroy: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof SystemdUnitDestroyInputSchema> = {},
-    ): Promise<{ destroyed: boolean }> => {
-      const opts = parseModelInput(SystemdUnitDestroyInputSchema, input);
-      const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
+  destroy: {
+    handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
+      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
-        throw new TerminalError(`destroy prevented for ${ctx.key}`);
+        throw new TerminalError(`destroy prevented for ${key}`);
       }
-      const sudo = opts.sudo ?? true;
-      const serviceUnit = serviceUnitFor(ctx.key);
+      const sudo = spec.sudo ?? true;
+      const serviceUnit = serviceUnitFor(key);
       await ctx.run(() =>
         checkedExec(`systemctl disable --now ${shlexQuote(serviceUnit)}`, {
-          ssh: opts.ssh,
+          ssh: spec.ssh,
           sudo,
           okExitCodes: "any",
         }),
       );
       await ctx.run(() =>
-        checkedExec(`rm -f ${shlexQuote(ctx.key)}`, { ssh: opts.ssh, sudo }),
+        checkedExec(`rm -f ${shlexQuote(key)}`, { ssh: spec.ssh, sudo }),
       );
       await ctx.run(() =>
-        checkedExec("systemctl daemon-reload", { ssh: opts.ssh, sudo }),
+        checkedExec("systemctl daemon-reload", { ssh: spec.ssh, sudo }),
       );
       return { destroyed: true };
     },

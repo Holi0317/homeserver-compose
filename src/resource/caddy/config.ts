@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { modelSpecInput, parseModelInput } from "../../lib/model.ts";
+import { defineModel } from "../../lib/model.ts";
 import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
 import { file } from "../file.ts";
 import {
@@ -30,13 +29,6 @@ export const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
 });
 
 export type CaddyConfigSpec = z.input<typeof CaddyConfigSpecSchema>;
-const CaddySpecInputSchema = modelSpecInput(CaddyConfigSpecSchema);
-const CaddyDestroyInputSchema = z.strictObject({
-  configDirectory: z.string().min(1),
-  preventDestroy: z.boolean().optional(),
-  ssh: TransportNameSchema.optional(),
-  sudo: z.boolean().optional(),
-});
 
 export interface CaddyRenderResult {
   digest: string;
@@ -71,39 +63,12 @@ const PREVENT_DESTROY_DEFAULT = true;
 
 type RenderedConfig = z.infer<typeof RenderedConfigSchema>;
 
-export const caddyConfig = restate.object({
+export const caddyConfig = defineModel({
   name: "CaddyConfig",
-  handlers: {
-    render: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof CaddySpecInputSchema>,
-    ): Promise<CaddyRenderResult> => {
-      const { spec } = parseModelInput(CaddySpecInputSchema, input);
-      // Journal-safety: the render/digest pipeline is pure code, but it must
-      // run inside ctx.run so replays reuse journaled outputs. Without this,
-      // editing the renderer (or zod types) mid-flight diverges every replay.
-      return await ctx
-        .run(() => {
-          InventorySchema.parse(spec.inventory);
-          const json = renderInventory(spec.inventory, spec.dynamicDns);
-          const digest = createHash("sha256").update(json).digest("hex");
-          const siteNames = (spec.inventory.sites ?? [])
-            .filter((site) => site.enabled)
-            .map((site) => site.name);
-          return { digest, siteNames, json };
-        })
-        .then((result) => {
-          ctx.set("config/current", result);
-          ctx.set(`config/${result.digest}`, result);
-          return { digest: result.digest, siteNames: result.siteNames };
-        });
-    },
+  spec: CaddyConfigSpecSchema,
 
-    check: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof CaddySpecInputSchema>,
-    ): Promise<CaddyCheckResult> => {
-      const { spec } = parseModelInput(CaddySpecInputSchema, input);
+  check: {
+    handler: async ({ ctx, spec }): Promise<CaddyCheckResult> => {
       const current = await ctx.get<RenderedConfig>("config/current");
       const svc = shlexQuote(spec.serviceName);
       const activePath = `${spec.configDirectory}/caddy.json`;
@@ -140,12 +105,10 @@ export const caddyConfig = restate.object({
         },
       };
     },
+  },
 
-    apply: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof CaddySpecInputSchema>,
-    ): Promise<CaddyDeployStatus> => {
-      const { spec } = parseModelInput(CaddySpecInputSchema, input);
+  apply: {
+    handler: async ({ ctx, spec }): Promise<CaddyDeployStatus> => {
       const current = await ctx.get<RenderedConfig>("config/current");
       if (
         current === null ||
@@ -324,24 +287,26 @@ export const caddyConfig = restate.object({
         }
       }
     },
+  },
 
-    destroy: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof CaddyDestroyInputSchema>,
-    ): Promise<{ destroyed: boolean; restoredPrevious: boolean }> => {
-      const opts = parseModelInput(CaddyDestroyInputSchema, input);
-      const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
+  destroy: {
+    handler: async ({
+      ctx,
+      key,
+      spec,
+    }): Promise<{ destroyed: boolean; restoredPrevious: boolean }> => {
+      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
         throw new TerminalError(
-          `destroy prevented for ${ctx.key} (public ingress config)`,
+          `destroy prevented for ${key} (public ingress config)`,
         );
       }
-      const sudo = opts.sudo ?? true;
-      const activePath = `${opts.configDirectory}/caddy.json`;
-      const previousPath = `${opts.configDirectory}/caddy.json.previous`;
+      const sudo = spec.sudo;
+      const activePath = `${spec.configDirectory}/caddy.json`;
+      const previousPath = `${spec.configDirectory}/caddy.json.previous`;
       const hadPrevious = await ctx.run(() =>
         checkedExec(`test -f ${shlexQuote(previousPath)}`, {
-          ssh: opts.ssh,
+          ssh: spec.ssh,
           sudo,
           okExitCodes: [0, 1],
         }),
@@ -351,10 +316,35 @@ export const caddyConfig = restate.object({
           hadPrevious.exitCode === 0
             ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
             : `rm -f ${shlexQuote(activePath)}`,
-          { ssh: opts.ssh, sudo },
+          { ssh: spec.ssh, sudo },
         ),
       );
       return { destroyed: true, restoredPrevious: hadPrevious.exitCode === 0 };
+    },
+  },
+
+  methods: {
+    render: {
+      handler: async ({ ctx, spec }): Promise<CaddyRenderResult> => {
+        // Journal-safety: the render/digest pipeline is pure code, but it must
+        // run inside ctx.run so replays reuse journaled outputs. Without this,
+        // editing the renderer (or zod types) mid-flight diverges every replay.
+        return await ctx
+          .run(() => {
+            InventorySchema.parse(spec.inventory);
+            const json = renderInventory(spec.inventory, spec.dynamicDns);
+            const digest = createHash("sha256").update(json).digest("hex");
+            const siteNames = (spec.inventory.sites ?? [])
+              .filter((site) => site.enabled)
+              .map((site) => site.name);
+            return { digest, siteNames, json };
+          })
+          .then((result) => {
+            ctx.set("config/current", result);
+            ctx.set(`config/${result.digest}`, result);
+            return { digest: result.digest, siteNames: result.siteNames };
+          });
+      },
     },
   },
 });

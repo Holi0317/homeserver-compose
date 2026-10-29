@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
-import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { modelSpecInput, parseModelInput } from "../lib/model.ts";
+import { defineModel } from "../lib/model.ts";
 import {
   checkedExec,
   shlexQuote,
@@ -31,7 +30,6 @@ export const FileSpecSchema = z.strictObject({
 });
 
 export type FileSpec = z.input<typeof FileSpecSchema>;
-const FileSpecInputSchema = modelSpecInput(FileSpecSchema);
 
 export interface FileCheckResult {
   converged: boolean;
@@ -42,14 +40,6 @@ export interface FileApplyResult {
   changed: boolean;
   digest: string;
 }
-
-const DestroyOptionsSchema = z.strictObject({
-  preventDestroy: z.boolean().optional(),
-  ssh: TransportNameSchema.optional(),
-  sudo: z.boolean().optional(),
-});
-
-export type DestroyOptions = z.input<typeof DestroyOptionsSchema>;
 
 export interface FileResource {
   key: string;
@@ -75,29 +65,25 @@ async function remoteDigest(
   return result.stdout.trim().split(/\s+/)[0] ?? null;
 }
 
-export const file = restate.object({
+export const file = defineModel({
   name: "File",
-  handlers: {
-    check: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof FileSpecInputSchema>,
-    ): Promise<FileCheckResult> => {
-      const { spec } = parseModelInput(FileSpecInputSchema, input);
+  spec: FileSpecSchema,
+
+  check: {
+    handler: async ({ ctx, key, spec }): Promise<FileCheckResult> => {
       const observed = await ctx.run(() =>
-        remoteDigest(ctx.key, spec.sudo ?? false, spec.ssh),
+        remoteDigest(key, spec.sudo ?? false, spec.ssh),
       );
       const converged = observed === sha256(spec.content);
       return { converged, observed: { digest: observed } };
     },
+  },
 
-    apply: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof FileSpecInputSchema>,
-    ): Promise<FileApplyResult> => {
-      const { spec } = parseModelInput(FileSpecInputSchema, input);
+  apply: {
+    handler: async ({ ctx, key, spec }): Promise<FileApplyResult> => {
       const sudo = spec.sudo ?? false;
       const mode = spec.mode ?? "0644";
-      const path = ctx.key;
+      const path = key;
       const wanted = sha256(spec.content);
       const observed = await ctx.run(() => remoteDigest(path, sudo, spec.ssh));
       if (observed === wanted) {
@@ -126,20 +112,18 @@ export const file = restate.object({
       });
       return { changed: true, digest: wanted };
     },
+  },
 
-    destroy: async (
-      ctx: restate.ObjectContext,
-      input: z.input<typeof DestroyOptionsSchema> = {},
-    ): Promise<{ destroyed: boolean }> => {
-      const opts = parseModelInput(DestroyOptionsSchema, input);
-      const prevent = opts.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
+  destroy: {
+    handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
+      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
       if (prevent) {
-        throw new TerminalError(`destroy prevented for ${ctx.key}`);
+        throw new TerminalError(`destroy prevented for ${key}`);
       }
       await ctx.run(() =>
-        checkedExec(`rm -f ${shlexQuote(ctx.key)}`, {
-          sudo: opts.sudo ?? false,
-          ssh: opts.ssh,
+        checkedExec(`rm -f ${shlexQuote(key)}`, {
+          sudo: spec.sudo ?? false,
+          ssh: spec.ssh,
         }),
       );
       return { destroyed: true };

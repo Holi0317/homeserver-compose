@@ -363,6 +363,64 @@ consumers at once. Per-user ACLs keep rotation and blast radius per
 application; logical databases layer keyspace separation on top of it.
 
 
+## Restate resource definition API
+
+Restate resource objects use `defineModel` from `src/lib/model.ts`. `check` and
+`apply` are required top-level lifecycle handlers; `destroy` is optional and
+top-level when the resource supports it. Put additional handlers under
+`methods`. This keeps the resource lifecycle visible without making the helper
+own method semantics.
+
+```ts
+export const file = defineModel({
+  name: "File",
+  spec: FileSpecSchema,
+  description: "File resource kind",
+  metadata: { owner: "lab" },
+  check: {
+    handler: async ({ ctx, key, spec }) => ({ converged: true }),
+  },
+  apply: {
+    args: FileApplyArgsSchema,
+    handler: async ({ ctx, key, spec, args }) => ({ changed: false }),
+  },
+  destroy: {
+    handler: async ({ ctx, key, spec }) => ({ destroyed: true }),
+  },
+  methods: {
+    render: {
+      handler: async ({ ctx, key, spec }) => ({ digest: "..." }),
+    },
+  },
+});
+```
+
+- `name` supplies the Restate object name.
+- `spec` is the Zod schema of the desired resource spec. Every method receives
+  the validated spec, so desired state and destroy guards live in one place.
+- `check` and `apply` are required Restate handlers; `destroy` is optional.
+- `methods` holds additional Restate handlers.
+- `description`, `metadata`, and `options` are forwarded to the Restate object;
+  `description` and `metadata` on a method are forwarded to that handler.
+
+Each method receives `{ ctx, key, spec, args }`:
+
+- `ctx` is the Restate object context;
+- `key` is the object key, the resource identity of the instance;
+- `spec` is the validated resource spec;
+- `args` are the validated per-invocation arguments of the method and are
+  absent when the method declares no `args` schema.
+
+The Restate input of a method is `{ spec, ...args }`, validated strictly:
+unknown keys are rejected and the spec envelope is mandatory. Per-invocation
+consent and execution controls (for example `allowRecreate`) belong in the
+method `args`, not in the spec.
+
+The helper only registers the handlers as a Restate virtual object. Resource
+handlers keep input validation, durable `ctx.run` boundaries, state management,
+and destructive-operation policy local. `methods` must not redefine
+`check`/`apply`/`destroy`; the helper rejects those reserved names.
+
 ## Definition of done for a new model type
 
 - The type name identifies a stable resource contract.

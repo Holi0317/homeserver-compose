@@ -42,11 +42,15 @@ Stack and decisions (POC = `lab-vwd.1`):
   is Restate's admin UI/logs.
 - **Model services**: each resource kind is an explicit Restate virtual object;
   instances are keyed by resource identity and retain state in object KV.
-  `check` and `apply` use a strict Zod `{ spec, ...options }` input envelope.
-  Composable schema helpers keep the model-specific handlers explicit rather
-  than hiding them behind a generic service factory.
-  Input parsing avoids journaling a second copy of specs; derived mutable output,
-  such as rendered config, stays inside `ctx.run` for replay safety.
+  Define resources with `defineModel`: the model declares the object name, the
+  Zod schema of the desired resource spec, and the lifecycle handlers —
+  `check` and `apply` are required, `destroy` is optional, extra handlers live
+  under `methods`. Every handler receives `{ctx, key, spec, args}`; the
+  Restate input of a method is `{spec, ...args}`, and `args` is absent when
+  the method declares no args schema. `description`, `metadata`, and Restate
+  object options are forwarded to the Restate object and handlers.
+  Handlers retain strict Zod validation and model-owned durable execution; the
+  helper does not impose convergence, state, or destruction semantics.
 - **Activities and gates**: `src/lib/ssh.ts` owns the shared SSH transport;
   remote work runs inside `ctx.run`. `src/lib/human-gate.ts` pairs durable
   promise wait/resolve calls.
