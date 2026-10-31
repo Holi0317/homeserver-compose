@@ -29,12 +29,16 @@ Stack and decisions (POC = `lab-vwd.1`):
   - `restate`: `restate-server --base-dir .restate`
   - `worker`: `tsx watch src/worker.ts`, HTTP/2 (h2c) service endpoint on 9080
   - restate ingress :8080, admin + web UI :9070.
-- **SSH transport**: `ssh2` reuses the selected SSH connection and pins its
-  ED25519 host key. Resource specs select the transport with `ssh` (default
-  `athena`); file content is staged over SFTP before remote `mv`/`chmod`.
-  Remote commands use pinned `/bin/sh -c` by default; `ShellSpec` can set the
-  shell binary, environment, working directory, and octal umask. With `sudo`,
-  `sudo -n` wraps the selected shell invocation, not the raw command.
+- **SSH transport**: the `Ssh` model (`src/resource/ssh.ts`) owns the
+  transport. Connection profiles are deployment configuration in
+  `config/ssh.yaml` (host, port, user, pinned ED25519 host key); a resource
+  spec selects one with `ssh` (default: the configured `defaultProfile`).
+  `src/lib/ssh.ts` is the transport implementation behind the model: it
+  reuses the selected SSH connection, pins the host key, and stages file
+  content over SFTP before a remote `mv`/`chmod`. Remote commands use pinned
+  `/bin/sh -c` by default; `ShellSpec` can set the shell binary, environment,
+  working directory, and octal umask. With `sudo`, `sudo -n` wraps the
+  selected shell invocation, not the raw command.
 - **State**: the restate journal and all durable state live under `.restate/`
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.
@@ -49,11 +53,15 @@ Stack and decisions (POC = `lab-vwd.1`):
   Restate input of a method is `{spec, ...args}`, and `args` is absent when
   the method declares no args schema. `description`, `metadata`, and Restate
   object options are forwarded to the Restate object and handlers.
+  A custom method may declare `kind: "shared"`: shared handlers run
+  concurrently for the same object key instead of queueing behind each other,
+  and they cannot write object state. The lifecycle handlers stay exclusive.
   Handlers retain strict Zod validation and model-owned durable execution; the
   helper does not impose convergence, state, or destruction semantics.
-- **Activities and gates**: `src/lib/ssh.ts` owns the shared SSH transport;
-  remote work runs inside `ctx.run`. `src/lib/human-gate.ts` pairs durable
-  promise wait/resolve calls.
+- **Activities and gates**: `src/resource/ssh.ts` is the SSH model; the
+  remote operations of the `Ssh` model run inside its own `ctx.run`, so every
+  remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
+  `src/lib/human-gate.ts` pairs durable promise wait/resolve calls.
 - **Secrets**: `op read` values are streamed into their consuming activity.
   Never return secret values from `ctx.run`; journal only non-secret results.
 

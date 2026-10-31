@@ -8,6 +8,25 @@ export type ModelContext = Pick<restate.ObjectContext, "run">;
 export type ModelArgsSchema = z.ZodObject<any, any>;
 
 /**
+ * Handler concurrency of one model method.
+ *
+ * `exclusive` (the default) runs one invocation per object key at a time.
+ * `shared` runs invocations concurrently for the same key; shared handlers
+ * cannot write object state.
+ */
+export type ModelMethodKind = "exclusive" | "shared";
+
+/** Context of an exclusive handler: full object context, state writes allowed. */
+export type ExclusiveHandlerContext = restate.ObjectContext;
+
+/** Context of a shared handler: concurrent per key, no state writes. */
+export type SharedHandlerContext = restate.ObjectSharedContext;
+
+/** Context handed to a handler of the given kind. */
+export type ModelHandlerContext<Kind extends ModelMethodKind> =
+  Kind extends "shared" ? SharedHandlerContext : ExclusiveHandlerContext;
+
+/**
  * Context handed to every model method handler.
  *
  * `spec` is the validated resource spec (model level), `args` are the
@@ -17,35 +36,72 @@ export type ModelArgsSchema = z.ZodObject<any, any>;
 export type ModelMethodContext<
   Spec,
   Args extends ModelArgsSchema | undefined,
+  Kind extends ModelMethodKind = "exclusive",
 > = [Args] extends [ModelArgsSchema]
   ? {
-      ctx: restate.ObjectContext;
+      ctx: ModelHandlerContext<Kind>;
       /** Object key: the resource identity of this instance. */
       key: string;
       spec: Spec;
       args: z.output<Args>;
     }
   : {
-      ctx: restate.ObjectContext;
+      ctx: ModelHandlerContext<Kind>;
       /** Object key: the resource identity of this instance. */
       key: string;
       spec: Spec;
     };
 
-/** One model method: optional args schema plus the handler implementation. */
-export interface ModelMethod<
-  Spec extends z.ZodType,
-  Args extends ModelArgsSchema | undefined,
-  Out,
-> {
+/** Fields shared by every model method definition. */
+interface ModelMethodOptions<Args extends ModelArgsSchema | undefined> {
   /** Per-invocation arguments, merged into the `{ spec, ...args }` input. */
   args?: Args;
   /** Human-readable description, forwarded to the Restate handler. */
   description?: string;
   /** Arbitrary key/value metadata, forwarded to the Restate handler. */
   metadata?: Record<string, string>;
-  handler: (input: ModelMethodContext<z.output<Spec>, Args>) => Out;
 }
+
+/** A model method that owns its object key while it runs. */
+export type ExclusiveModelMethod<
+  Spec extends z.ZodType,
+  Args extends ModelArgsSchema | undefined,
+  Out,
+> = ModelMethodOptions<Args> & {
+  kind?: "exclusive";
+  handler: (
+    input: ModelMethodContext<z.output<Spec>, Args, "exclusive">,
+  ) => Out;
+};
+
+/** A model method that runs concurrently with the shared handlers of its key. */
+export type SharedModelMethod<
+  Spec extends z.ZodType,
+  Args extends ModelArgsSchema | undefined,
+  Out,
+> = ModelMethodOptions<Args> & {
+  kind: "shared";
+  handler: (input: ModelMethodContext<z.output<Spec>, Args, "shared">) => Out;
+};
+
+/**
+ * One model method: optional args schema plus the handler implementation.
+ *
+ * The `kind` field selects the handler concurrency. An exclusive handler owns
+ * the object key while it runs and may write object state; a shared handler
+ * runs concurrently with other shared handlers of the same key and may not
+ * write state.
+ */
+export type ModelMethod<
+  Spec extends z.ZodType,
+  Args extends ModelArgsSchema | undefined,
+  Out,
+> = ExclusiveModelMethod<Spec, Args, Out> | SharedModelMethod<Spec, Args, Out>;
+
+/** Handler kind of a model method definition. */
+export type MethodKindOf<Method> = Method extends { kind: "shared" }
+  ? "shared"
+  : "exclusive";
 
 /**
  * Custom methods of a model. The args schema of a custom method is validated
@@ -54,12 +110,18 @@ export interface ModelMethod<
  */
 export type ModelMethods<Spec extends z.ZodType> = Record<
   string,
-  {
-    args?: ModelArgsSchema;
-    description?: string;
-    metadata?: Record<string, string>;
-    handler: (input: ModelMethodContext<z.output<Spec>, any>) => unknown;
-  }
+  | (ModelMethodOptions<ModelArgsSchema> & {
+      kind?: "exclusive";
+      handler: (
+        input: ModelMethodContext<z.output<Spec>, any, "exclusive">,
+      ) => unknown;
+    })
+  | (ModelMethodOptions<ModelArgsSchema> & {
+      kind: "shared";
+      handler: (
+        input: ModelMethodContext<z.output<Spec>, any, "shared">,
+      ) => unknown;
+    })
 >;
 
 /** Wire shape of a method invocation: the spec plus the method arguments. */
@@ -92,7 +154,7 @@ type OutOfMethod<Method> = Method extends {
   : never;
 
 type CustomHandler<Spec extends z.ZodType, Method> = (
-  ctx: restate.ObjectContext,
+  ctx: ModelHandlerContext<MethodKindOf<Method>>,
   input: EnvelopeInput<Spec, ArgsOfMethod<Method>>,
 ) => Promise<Awaited<OutOfMethod<Method>>>;
 
@@ -152,11 +214,23 @@ function envelopeSchema(
   return base.extend(shape);
 }
 
-/** A wrapped model method, ready to be registered as a Restate handler. */
-type WrappedHandler = (
+/**
+ * A wrapped model method, ready to be registered as a Restate handler.
+ *
+ * Exclusive handlers receive the object context, shared handlers the shared
+ * context; the wrapper itself accepts both.
+ */
+type ExclusiveWrappedHandler = (
   ctx: restate.ObjectContext,
   input: unknown,
 ) => Promise<unknown>;
+
+type SharedWrappedHandler = (
+  ctx: restate.ObjectSharedContext,
+  input: unknown,
+) => Promise<unknown>;
+
+type WrappedHandler = ExclusiveWrappedHandler | SharedWrappedHandler;
 
 /**
  * Parse the method input.
@@ -190,13 +264,19 @@ function toRestateHandler<
 >(spec: Spec, method: ModelMethod<Spec, Args, Out>): WrappedHandler {
   const schema = envelopeSchema(spec, method.args);
   const argKeys = method.args ? Object.keys(method.args.shape) : [];
-  return async (ctx, input) => {
+  const invoke = method.handler as (
+    input: ModelMethodContext<z.output<Spec>, Args>,
+  ) => Out;
+  return async (
+    ctx: restate.ObjectContext | restate.ObjectSharedContext,
+    input: unknown,
+  ) => {
     const parsed = parseInput(schema, input) as Record<string, unknown>;
     const args =
       argKeys.length === 0
         ? undefined
         : Object.fromEntries(argKeys.map((key) => [key, parsed[key]]));
-    return await method.handler({
+    return await invoke({
       ctx,
       key: ctx.key,
       spec: parsed.spec as z.output<Spec>,
@@ -238,6 +318,11 @@ export function modelRoutes<Name extends string, Handlers>(
  * resource spec; `args` are the validated per-invocation arguments and are
  * absent when the method declares no `args` schema. The Restate input of a
  * method is `{ spec, ...args }`.
+ *
+ * A custom method may declare `kind: "shared"`. Shared handlers run
+ * concurrently with the other shared handlers of the same object key instead
+ * of queueing behind them, and they cannot write object state. The lifecycle
+ * handlers `check`, `apply` and `destroy` are always exclusive.
  */
 export function defineModel<
   const Name extends string,
@@ -261,11 +346,11 @@ export function defineModel<
   /** Restate object options, forwarded as-is. */
   options?: restate.ObjectOptions;
   /** Report whether the resource is converged. */
-  check: ModelMethod<Spec, CheckArgs, CheckOut>;
+  check: ExclusiveModelMethod<Spec, CheckArgs, CheckOut>;
   /** Converge the resource onto the desired spec. */
-  apply: ModelMethod<Spec, ApplyArgs, ApplyOut>;
+  apply: ExclusiveModelMethod<Spec, ApplyArgs, ApplyOut>;
   /** Remove the resource owned by the model. */
-  destroy?: ModelMethod<Spec, DestroyArgs, DestroyOut>;
+  destroy?: ExclusiveModelMethod<Spec, DestroyArgs, DestroyOut>;
   /** Additional handlers of the resource. */
   methods?: Methods;
 }): restate.VirtualObjectDefinition<
@@ -289,14 +374,25 @@ export function defineModel<
   }
 
   const withHandlerOptions = (
-    method: { description?: string; metadata?: Record<string, string> },
+    method: {
+      kind?: ModelMethodKind;
+      description?: string;
+      metadata?: Record<string, string>;
+    },
     handler: WrappedHandler,
   ): WrappedHandler => {
+    const options = {
+      description: method.description,
+      metadata: method.metadata,
+    };
+    if (method.kind === "shared") {
+      return restate.handlers.object.shared(
+        options,
+        handler as SharedWrappedHandler,
+      );
+    }
     if (!method.description && !method.metadata) return handler;
-    return restate.handlers.object.exclusive(
-      { description: method.description, metadata: method.metadata },
-      handler,
-    );
+    return restate.handlers.object.exclusive(options, handler);
   };
 
   const handlers = {

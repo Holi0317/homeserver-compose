@@ -1,0 +1,15 @@
+# SSH connection profiles.
+#
+# Each profile names one remote host: where to connect, as whom, and the
+# host key fingerprint the transport pins. The `Ssh` model resolves a profile
+# by name; resource models reference one through their `ssh` spec field.
+#
+# The default profile is used by models that do not name one.
+defaultProfile: athena
+
+profiles:
+  - name: athena
+    host: sg-athena.tail351aa.ts.net
+    port: 22
+    user: hollis.wu
+    hostKeyFingerprint: SHA256:ycIwSMdjfAyd5LMzT04RdcXiyz07aWHso7KUDN2jI8g

@@ -1,11 +1,13 @@
-import {
-  checkedExecLocal,
-  pipeIntoSsh,
-  type RemoteRunResult,
-  type ShellSpec,
-  type TransportName,
-} from "./ssh.ts";
+import { checkedExecLocal } from "./ssh.ts";
 import type { ModelContext } from "./model.ts";
+
+/**
+ * Local secret helpers.
+ *
+ * The 1Password CLI runs on the laptop, next to the worker. Reading a secret
+ * value stays local: it is piped into the remote consumer by the SSH model
+ * and never appears in an invocation input, a run output or an error.
+ */
 
 /** Verify a 1Password reference without exposing its value to the journal. */
 export async function verifyOpReference(
@@ -17,29 +19,4 @@ export async function verifyOpReference(
       timeoutSec: 60,
     });
   });
-}
-
-/**
- * Stream a 1Password value directly into its remote consumer inside one durable
- * step. Only the remote command result is journaled; callers must keep that
- * result free of secret values as well.
- */
-export async function pipeOpSecretIntoSsh(
-  ctx: ModelContext,
-  reference: string,
-  remoteCommand: string,
-  options: {
-    ssh?: TransportName;
-    sudo?: boolean;
-    timeoutSec?: number;
-    shell?: ShellSpec;
-  } = {},
-): Promise<RemoteRunResult> {
-  return await ctx.run(() =>
-    pipeIntoSsh(
-      `op read ${JSON.stringify(reference)} | tr -d '\\r\\n'`,
-      remoteCommand,
-      options,
-    ),
-  );
 }

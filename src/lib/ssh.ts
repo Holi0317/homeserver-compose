@@ -13,34 +13,33 @@ import {
  * SSH2 connections, pin the Tailscale SSH host key, and must run inside
  * `ctx.run(...)` so Restate journals each invocation and result. Never return
  * secret values from a run step.
+ *
+ * The transport knows nothing about which hosts exist: a connection profile
+ * names the target, and the `Ssh` model owns the profiles.
  */
 
-const ATHENA_FINGERPRINT = "SHA256:ycIwSMdjfAyd5LMzT04RdcXiyz07aWHso7KUDN2jI8g";
-
-export const TRANSPORTS = Object.freeze({
-  athena: Object.freeze({
-    kind: "tailscale",
-    host: "sg-athena.tail351aa.ts.net",
-    port: 22,
-    user: "hollis.wu",
-    hostKeyFingerprint: ATHENA_FINGERPRINT,
-  }),
+/** Connection profile of one SSH target. */
+export const SshProfileSchema = z.strictObject({
+  /** Host name or address of the target. */
+  host: z.string().min(1),
+  /** TCP port of the SSH service. */
+  port: z.number().int().min(1).max(65535).default(22),
+  /** Remote user name. */
+  user: z.string().min(1),
+  /** Pinned host key fingerprint, `SHA256:<base64 of the sha256 digest>`. */
+  hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
 });
 
-export type TransportName = keyof typeof TRANSPORTS;
+export type SshProfile = z.infer<typeof SshProfileSchema>;
 
-export const TransportNameSchema = z.custom<TransportName>(
-  (value): value is TransportName =>
-    typeof value === "string" && Object.hasOwn(TRANSPORTS, value),
-  "Unknown SSH transport",
-);
-type Transport = (typeof TRANSPORTS)[TransportName];
-
-export function transportFor(name: string): Transport {
-  if (!Object.hasOwn(TRANSPORTS, name)) {
-    throw new Error(`Unknown SSH transport: ${name}`);
-  }
-  return TRANSPORTS[name as TransportName];
+/** Options of one remote command. */
+export interface SshRunOptions {
+  /** Run the command through `sudo -n`. */
+  sudo?: boolean;
+  /** Wall-clock limit of the command, in seconds. */
+  timeoutSec?: number;
+  /** Shell the command runs in. */
+  shell?: ShellSpec;
 }
 
 export function shlexQuote(value: string): string {
@@ -90,13 +89,6 @@ export interface ShellSpec {
   umask?: string;
 }
 
-interface ExecOptions {
-  ssh?: TransportName;
-  sudo?: boolean;
-  timeoutSec?: number;
-  shell?: ShellSpec;
-}
-
 export class ExecFailure extends Error {
   public readonly result: RemoteRunResult;
 
@@ -107,7 +99,12 @@ export class ExecFailure extends Error {
   }
 }
 
-function assertOk(
+/**
+ * Assert that a command succeeded.
+ *
+ * A non-zero exit is a failure unless the caller allows it explicitly.
+ */
+export function assertOk(
   command: string,
   result: RemoteRunResult,
   okExitCodes?: number[] | "any",
@@ -133,28 +130,32 @@ interface PooledConnection {
   ready: Promise<void>;
 }
 
-const connections = new Map<TransportName, PooledConnection>();
+/** Pooled connections, one per target, keyed by user, host and port. */
+const connections = new Map<string, PooledConnection>();
+
+function poolKey(profile: SshProfile): string {
+  return `${profile.user}@${profile.host}:${profile.port}`;
+}
 
 function hostFingerprint(key: Buffer): string {
   const digest = createHash("sha256").update(key).digest("base64");
   return `SHA256:${digest.replace(/=+$/, "")}`;
 }
 
-function connectionFor(name: TransportName): Promise<PooledConnection> {
+function connectionFor(profile: SshProfile): Promise<PooledConnection> {
+  const name = poolKey(profile);
   const cached = connections.get(name);
   if (cached !== undefined && !cached.dead) {
     return cached.ready.then(() => cached);
   }
 
-  const transport = transportFor(name);
   const client = new Client();
-  let resolveReady!: () => void;
-  let rejectReady!: (error: Error) => void;
+  const {
+    promise: ready,
+    resolve: resolveReady,
+    reject: rejectReady,
+  } = Promise.withResolvers<void>();
   let settled = false;
-  const ready = new Promise<void>((resolve, reject) => {
-    resolveReady = resolve;
-    rejectReady = reject;
-  });
   const connection: PooledConnection = { client, dead: false, ready };
 
   const invalidate = (error: Error): void => {
@@ -176,15 +177,15 @@ function connectionFor(name: TransportName): Promise<PooledConnection> {
   client.once("close", () => invalidate(new Error("SSH connection closed")));
 
   const config: ConnectConfig = {
-    host: transport.host,
-    port: transport.port,
-    username: transport.user,
+    host: profile.host,
+    port: profile.port,
+    username: profile.user,
     readyTimeout: 10_000,
     keepaliveInterval: 15_000,
     keepaliveCountMax: 3,
     algorithms: { serverHostKey: ["ssh-ed25519"] },
     hostVerifier: (key: Buffer) =>
-      hostFingerprint(key) === transport.hostKeyFingerprint,
+      hostFingerprint(key) === profile.hostKeyFingerprint,
   };
 
   connections.set(name, connection);
@@ -197,11 +198,11 @@ function connectionFor(name: TransportName): Promise<PooledConnection> {
 }
 
 async function withConnection<T>(
-  name: TransportName,
+  profile: SshProfile,
   operation: (connection: PooledConnection) => Promise<T>,
 ): Promise<T> {
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const connection = await connectionFor(name);
+    const connection = await connectionFor(profile);
     try {
       return await operation(connection);
     } catch (error) {
@@ -222,7 +223,8 @@ function executeOnConnection(
   maxBuffer: number,
   localPrefix?: string,
 ): Promise<RemoteRunResult> {
-  return new Promise((resolve, reject) => {
+  const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
+  const run = (): void => {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     const localStderr: Buffer[] = [];
@@ -340,7 +342,9 @@ function executeOnConnection(
         producer.stdout?.pipe(channel);
       }
     });
-  });
+  };
+  run();
+  return promise;
 }
 
 function shellInvocation(command: string, shell: ShellSpec = {}): string {
@@ -388,26 +392,17 @@ function shellInvocation(command: string, shell: ShellSpec = {}): string {
   return `${shlexQuote(binary)} -c ${shlexQuote(script)}`;
 }
 
-/** Run one command through an explicit shell; sudo wraps the shell process. */
+/** Run one command on the target through an explicit shell; sudo wraps the shell process. */
 export async function exec(
+  profile: SshProfile,
   command: string,
-  { ssh = "athena", sudo = false, timeoutSec = 300, shell }: ExecOptions = {},
+  { sudo = false, timeoutSec = 300, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(command, shell);
   const target = sudo ? `sudo -n ${invocation}` : invocation;
-  return withConnection(ssh, (connection) =>
+  return withConnection(profile, (connection) =>
     executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
   );
-}
-
-export async function checkedExec(
-  command: string,
-  options: ExecOptions & { okExitCodes?: number[] | "any" } = {},
-): Promise<RemoteRunResult> {
-  const { okExitCodes, ...rest } = options;
-  const result = await exec(command, rest);
-  assertOk(command, result, okExitCodes);
-  return result;
 }
 
 /** Run one shell command locally on the laptop (op CLI, pipes into ssh). */
@@ -443,23 +438,14 @@ export async function checkedExecLocal(
 
 /** Run a local shell prefix and pipe its stdout through a remote ShellSpec. */
 export async function pipeIntoSsh(
+  profile: SshProfile,
   localPrefix: string,
   remoteCommand: string,
-  {
-    ssh = "athena",
-    sudo = false,
-    timeoutSec = 120,
-    shell,
-  }: {
-    ssh?: TransportName;
-    sudo?: boolean;
-    timeoutSec?: number;
-    shell?: ShellSpec;
-  } = {},
+  { sudo = false, timeoutSec = 120, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(remoteCommand, shell);
   const target = sudo ? `sudo -n ${invocation}` : invocation;
-  return withConnection(ssh, (connection) =>
+  return withConnection(profile, (connection) =>
     executeOnConnection(
       connection,
       target,
@@ -476,7 +462,8 @@ function writeSftpOnce(
   content: Buffer,
   timeoutSec: number,
 ): Promise<void> {
-  return new Promise((resolve, reject) => {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const run = (): void => {
     let sftp: SFTPWrapper | undefined;
     let settled = false;
     let timer: NodeJS.Timeout | undefined;
@@ -519,20 +506,87 @@ function writeSftpOnce(
         (writeError) => finish(writeError ?? undefined),
       );
     });
-  });
+  };
+  run();
+  return promise;
 }
 
-/** Write a UTF-8 file over SFTP, normally to a temporary remote staging path. */
-export async function writeSftpFile(
+/**
+ * Write a file on the target host.
+ *
+ * The content is staged over SFTP and then moved into place with a shell
+ * command, so the target path never holds a partially written file. The
+ * staging path is random; the move makes the write atomic for the reader.
+ */
+export async function writeFile(
+  profile: SshProfile,
   remotePath: string,
   content: string,
   {
-    ssh = "athena",
+    mode,
+    sudo = false,
     timeoutSec = 120,
-  }: { ssh?: TransportName; timeoutSec?: number } = {},
+  }: { mode?: string; sudo?: boolean; timeoutSec?: number } = {},
 ): Promise<void> {
+  const staging = `/tmp/lab-upload-${crypto.randomUUID().slice(0, 8)}`;
   const data = Buffer.from(content, "utf8");
-  await withConnection(ssh, (connection) =>
-    writeSftpOnce(connection, remotePath, data, timeoutSec),
+  await withConnection(profile, (connection) =>
+    writeSftpOnce(connection, staging, data, timeoutSec),
   );
+  const move = `mv -f ${shlexQuote(staging)} ${shlexQuote(remotePath)}`;
+  const command =
+    mode === undefined
+      ? move
+      : `${move} && chmod ${mode} ${shlexQuote(remotePath)}`;
+  const result = await exec(profile, command, { sudo, timeoutSec });
+  assertOk(command, result);
 }
+
+/**
+ * Verify that the target is reachable and that its host key still matches the
+ * pinned fingerprint. A mismatching host key fails the connection.
+ */
+export async function probeHost(profile: SshProfile): Promise<void> {
+  await connectionFor(profile);
+}
+
+/**
+ * Transport operations the `Ssh` model needs.
+ *
+ * The model depends on this interface, not on the ssh2 client, so the model
+ * can be exercised without a network.
+ */
+export interface SshTransport {
+  /** Run one command on the target host. */
+  exec(
+    profile: SshProfile,
+    command: string,
+    options: SshRunOptions,
+  ): Promise<RemoteRunResult>;
+  /** Run a local command and pipe its stdout into a remote command. */
+  pipe(
+    profile: SshProfile,
+    localPrefix: string,
+    remoteCommand: string,
+    options: SshRunOptions,
+  ): Promise<RemoteRunResult>;
+  /** Write a file on the target host, staged and moved into place. */
+  writeFile(
+    profile: SshProfile,
+    remotePath: string,
+    content: string,
+    options: { mode?: string; sudo?: boolean; timeoutSec?: number },
+  ): Promise<void>;
+  /** Verify that the target host is reachable and its host key is pinned. */
+  probe(profile: SshProfile): Promise<void>;
+}
+
+/** The transport backed by the ssh2 client. */
+export const nodeSshTransport: SshTransport = {
+  exec: (profile, command, options) => exec(profile, command, options),
+  pipe: (profile, localPrefix, remoteCommand, options) =>
+    pipeIntoSsh(profile, localPrefix, remoteCommand, options),
+  writeFile: (profile, remotePath, content, options) =>
+    writeFile(profile, remotePath, content, options),
+  probe: (profile) => probeHost(profile),
+};

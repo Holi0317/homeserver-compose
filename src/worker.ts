@@ -4,6 +4,7 @@ import { caddyConfig } from "./resource/caddy/config.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
 import { systemdUnit } from "./resource/systemd/unit.ts";
 import { file } from "./resource/file.ts";
+import { ssh } from "./resource/ssh.ts";
 
 /**
  * Restate worker endpoint for the lab-vwd.1 spike. One kind object per
@@ -11,6 +12,6 @@ import { file } from "./resource/file.ts";
  * (pure data) live under src/app/<app>.
  */
 void restate.serve({
-  services: [caddyConfig, systemdUnit, podmanSecret, file, appCaddy],
+  services: [caddyConfig, systemdUnit, podmanSecret, file, ssh, appCaddy],
   port: 9080,
 });

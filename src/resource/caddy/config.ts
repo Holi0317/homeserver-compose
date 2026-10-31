@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../../lib/model.ts";
-import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
+import { shlexQuote } from "../../lib/ssh.ts";
+import { sshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
 import {
   ConfigGlobalArgumentsSchema,
@@ -23,7 +24,8 @@ export const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
   remote: true,
   timeoutSeconds: true,
 }).extend({
-  ssh: TransportNameSchema.optional(),
+  /** Name of the SSH connection profile. */
+  ssh: z.string().min(1).optional(),
   sudo: z.boolean(),
   preventDestroy: z.boolean().optional(),
 });
@@ -72,20 +74,17 @@ export const caddyConfig = defineModel({
       const current = await ctx.get<RenderedConfig>("config/current");
       const svc = shlexQuote(spec.serviceName);
       const activePath = `${spec.configDirectory}/caddy.json`;
-      const remote = await ctx.run(() =>
-        checkedExec(`sha256sum ${shlexQuote(activePath)}`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo,
-          okExitCodes: "any",
-        }),
-      );
-      const state = await ctx.run(() =>
-        checkedExec(`systemctl show ${svc} --property=LoadState --value`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo,
-          okExitCodes: "any",
-        }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      const remote = await target.exec({
+        command: `sha256sum ${shlexQuote(activePath)}`,
+        sudo: spec.sudo,
+        okExitCodes: "any",
+      });
+      const state = await target.exec({
+        command: `systemctl show ${svc} --property=LoadState --value`,
+        sudo: spec.sudo,
+        okExitCodes: "any",
+      });
       const remoteDigest =
         remote.exitCode === 0
           ? (remote.stdout.trim().split(/\s+/)[0] ?? null)
@@ -127,14 +126,13 @@ export const caddyConfig = defineModel({
       const previousPath = `${configDir}/caddy.json.previous`;
       const svc = shlexQuote(spec.serviceName);
       const qCandidate = shlexQuote(candidatePath);
+      const target = sshTarget(ctx, spec.ssh);
 
-      const loadState = await ctx.run(() =>
-        checkedExec(`systemctl show ${svc} --property=LoadState --value`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo,
-          okExitCodes: "any",
-        }),
-      );
+      const loadState = await target.exec({
+        command: `systemctl show ${svc} --property=LoadState --value`,
+        sudo: spec.sudo,
+        okExitCodes: "any",
+      });
       const serviceAvailable =
         loadState.exitCode === 0 && loadState.stdout.trim() !== "not-found";
 
@@ -142,12 +140,10 @@ export const caddyConfig = defineModel({
       let hadPrevious = false;
 
       try {
-        await ctx.run(() =>
-          checkedExec(
-            `install -d -o 0 -g 1000 -m 0750 ${shlexQuote(configDir)}`,
-            { ssh: spec.ssh, sudo: spec.sudo },
-          ),
-        );
+        await target.exec({
+          command: `install -d -o 0 -g 1000 -m 0750 ${shlexQuote(configDir)}`,
+          sudo: spec.sudo,
+        });
         await ctx.objectClient(file, candidatePath).apply({
           spec: {
             ssh: spec.ssh,
@@ -157,78 +153,63 @@ export const caddyConfig = defineModel({
           },
         });
 
-        const validate = await ctx.run(() =>
-          checkedExec(
-            [
-              "podman",
-              "run",
-              "--rm",
-              "--volume",
-              `${candidatePath}:/etc/caddy/caddy.json:ro,Z`,
-              "--secret",
-              "cloudflare-api-token,type=env,target=CLOUDFLARE_API_TOKEN",
-              spec.caddyImage,
-              "caddy",
-              "validate",
-              "--config",
-              "/etc/caddy/caddy.json",
-            ]
-              .map(shlexQuote)
-              .join(" "),
-            {
-              ssh: spec.ssh,
-              sudo: spec.sudo,
-              timeoutSec: 300,
-              okExitCodes: "any",
-            },
-          ),
-        );
+        const validate = await target.exec({
+          command: [
+            "podman",
+            "run",
+            "--rm",
+            "--volume",
+            `${candidatePath}:/etc/caddy/caddy.json:ro,Z`,
+            "--secret",
+            "cloudflare-api-token,type=env,target=CLOUDFLARE_API_TOKEN",
+            spec.caddyImage,
+            "caddy",
+            "validate",
+            "--config",
+            "/etc/caddy/caddy.json",
+          ]
+            .map(shlexQuote)
+            .join(" "),
+          sudo: spec.sudo,
+          timeoutSec: 300,
+          okExitCodes: "any",
+        });
         if (validate.exitCode !== 0) {
           throw new TerminalError(
             `Remote host rejected the Caddy candidate:\n${validate.stderr}`,
           );
         }
 
-        const previousState = await ctx.run(() =>
-          checkedExec(`test -f ${shlexQuote(activePath)}`, {
-            ssh: spec.ssh,
-            sudo: spec.sudo,
-            okExitCodes: [0, 1],
-          }),
-        );
+        const previousState = await target.exec({
+          command: `test -f ${shlexQuote(activePath)}`,
+          sudo: spec.sudo,
+          okExitCodes: [0, 1],
+        });
         hadPrevious = previousState.exitCode === 0;
-        await ctx.run(() =>
-          checkedExec(
-            hadPrevious
-              ? `cp -f ${shlexQuote(activePath)} ${shlexQuote(previousPath)}`
-              : `rm -f ${shlexQuote(previousPath)}`,
-            { ssh: spec.ssh, sudo: spec.sudo },
-          ),
-        );
+        await target.exec({
+          command: hadPrevious
+            ? `cp -f ${shlexQuote(activePath)} ${shlexQuote(previousPath)}`
+            : `rm -f ${shlexQuote(previousPath)}`,
+          sudo: spec.sudo,
+        });
 
-        await ctx.run(() =>
-          checkedExec(`mv -f ${qCandidate} ${shlexQuote(activePath)}`, {
-            ssh: spec.ssh,
-            sudo: spec.sudo,
-          }),
-        );
+        await target.exec({
+          command: `mv -f ${qCandidate} ${shlexQuote(activePath)}`,
+          sudo: spec.sudo,
+        });
         activated = true;
 
         if (serviceAvailable) {
-          await ctx.run(() =>
-            checkedExec(`systemctl reload ${svc}`, {
-              ssh: spec.ssh,
-              sudo: spec.sudo,
-            }),
-          );
+          await target.exec({
+            command: `systemctl reload ${svc}`,
+            sudo: spec.sudo,
+          });
         }
 
-        const digestResult = await ctx.run(() =>
-          checkedExec(`sha256sum ${shlexQuote(activePath)}`, {
-            ssh: spec.ssh,
-            sudo: spec.sudo,
-          }),
-        );
+        const digestResult = await target.exec({
+          command: `sha256sum ${shlexQuote(activePath)}`,
+          sudo: spec.sudo,
+        });
         const remoteDigest = digestResult.stdout.trim().split(/\s+/)[0];
         if (remoteDigest !== digest) {
           throw new TerminalError(
@@ -253,17 +234,16 @@ export const caddyConfig = defineModel({
             ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
             : `rm -f ${shlexQuote(activePath)}`;
           try {
-            await ctx.run(() =>
-              checkedExec(rollbackCommand, { ssh: spec.ssh, sudo: spec.sudo }),
-            );
+            await target.exec({
+              command: rollbackCommand,
+              sudo: spec.sudo,
+            });
             if (serviceAvailable) {
-              await ctx.run(() =>
-                checkedExec(`systemctl reload ${svc}`, {
-                  ssh: spec.ssh,
-                  sudo: spec.sudo,
-                  okExitCodes: "any",
-                }),
-              );
+              await target.exec({
+                command: `systemctl reload ${svc}`,
+                sudo: spec.sudo,
+                okExitCodes: "any",
+              });
             }
           } catch (rollbackError) {
             throw new TerminalError(
@@ -274,13 +254,11 @@ export const caddyConfig = defineModel({
         throw error;
       } finally {
         try {
-          await ctx.run(() =>
-            checkedExec(`rm -f ${qCandidate}`, {
-              ssh: spec.ssh,
-              sudo: spec.sudo,
-              okExitCodes: "any",
-            }),
-          );
+          await target.exec({
+            command: `rm -f ${qCandidate}`,
+            sudo: spec.sudo,
+            okExitCodes: "any",
+          });
         } catch {
           // Leaving a stale caddy.json.next on a host outage is harmless and
           // the next apply removes it before staging a new candidate.
@@ -304,21 +282,19 @@ export const caddyConfig = defineModel({
       const sudo = spec.sudo;
       const activePath = `${spec.configDirectory}/caddy.json`;
       const previousPath = `${spec.configDirectory}/caddy.json.previous`;
-      const hadPrevious = await ctx.run(() =>
-        checkedExec(`test -f ${shlexQuote(previousPath)}`, {
-          ssh: spec.ssh,
-          sudo,
-          okExitCodes: [0, 1],
-        }),
-      );
-      await ctx.run(() =>
-        checkedExec(
+      const target = sshTarget(ctx, spec.ssh);
+      const hadPrevious = await target.exec({
+        command: `test -f ${shlexQuote(previousPath)}`,
+        sudo,
+        okExitCodes: [0, 1],
+      });
+      await target.exec({
+        command:
           hadPrevious.exitCode === 0
             ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
             : `rm -f ${shlexQuote(activePath)}`,
-          { ssh: spec.ssh, sudo },
-        ),
-      );
+        sudo,
+      });
       return { destroyed: true, restoredPrevious: hadPrevious.exitCode === 0 };
     },
   },

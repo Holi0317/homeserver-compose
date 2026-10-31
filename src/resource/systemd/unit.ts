@@ -1,7 +1,8 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../../lib/model.ts";
-import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
+import { shlexQuote } from "../../lib/ssh.ts";
+import { sshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
 
 /**
@@ -20,8 +21,9 @@ const PREVENT_DESTROY_DEFAULT = true;
 export const SystemdUnitSpecSchema = z.strictObject({
   /** Full unit file content; undefined = content managed elsewhere, act only. */
   content: z.string().optional(),
+  /** Name of the SSH connection profile. */
+  ssh: z.string().min(1).optional(),
   /** systemctl target; default derives from the key per generator mapping. */
-  ssh: TransportNameSchema.optional(),
   serviceUnit: z.string().optional(),
   sudo: z.boolean().optional(),
   /** Terraform-style guard honored by destroy; kind default = protected. */
@@ -88,32 +90,26 @@ export const systemdUnit = defineModel({
 
   check: {
     handler: async ({ ctx, key, spec }): Promise<UnitCheckResult> => {
-      const existing = await ctx.run(() =>
-        checkedExec(`cat ${shlexQuote(key)}`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo ?? false,
-          okExitCodes: "any",
-          timeoutSec: 60,
-        }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      const existing = await target.exec({
+        command: `cat ${shlexQuote(key)}`,
+        sudo: spec.sudo ?? false,
+        okExitCodes: "any",
+        timeoutSec: 60,
+      });
       const present = existing.exitCode === 0;
       const contentMatch = present && existing.stdout === spec.content;
 
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
-      const show = await ctx.run(() =>
-        checkedExec(
-          [
-            `systemctl show ${shlexQuote(serviceUnit)}`,
-            "--property=LoadState,ActiveState,UnitFileState",
-          ].join(" "),
-          {
-            ssh: spec.ssh,
-            sudo: spec.sudo ?? false,
-            okExitCodes: "any",
-            timeoutSec: 60,
-          },
-        ),
-      );
+      const show = await target.exec({
+        command: [
+          `systemctl show ${shlexQuote(serviceUnit)}`,
+          "--property=LoadState,ActiveState,UnitFileState",
+        ].join(" "),
+        sudo: spec.sudo ?? false,
+        okExitCodes: "any",
+        timeoutSec: 60,
+      });
       let serviceState: UnitCheckResult["observed"]["serviceState"] = null;
       if (show.exitCode === 0) {
         const props: Record<string, string> = {};
@@ -139,6 +135,7 @@ export const systemdUnit = defineModel({
     args: UnitApplyArgsSchema,
     handler: async ({ ctx, key, spec, args }): Promise<UnitApplyResult> => {
       const { action, force } = args;
+      const target = sshTarget(ctx, spec.ssh);
       let changed = false;
       if (spec.content !== undefined) {
         const outcome = await ctx.objectClient(file, key).apply({
@@ -150,23 +147,19 @@ export const systemdUnit = defineModel({
         });
         changed = outcome.changed;
       }
-      await ctx.run(() =>
-        checkedExec("systemctl daemon-reload", {
-          ssh: spec.ssh,
-          sudo: spec.sudo ?? true,
-        }),
-      );
+      await target.exec({
+        command: "systemctl daemon-reload",
+        sudo: spec.sudo ?? true,
+      });
       if (action === undefined || (changed === false && !force)) {
         return { changed, action: null };
       }
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
-      await ctx.run(() =>
-        checkedExec(`systemctl ${action} ${shlexQuote(serviceUnit)}`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo ?? true,
-          timeoutSec: 600,
-        }),
-      );
+      await target.exec({
+        command: `systemctl ${action} ${shlexQuote(serviceUnit)}`,
+        sudo: spec.sudo ?? true,
+        timeoutSec: 600,
+      });
       return { changed, action };
     },
   },
@@ -179,19 +172,20 @@ export const systemdUnit = defineModel({
       }
       const sudo = spec.sudo ?? true;
       const serviceUnit = serviceUnitFor(key);
-      await ctx.run(() =>
-        checkedExec(`systemctl disable --now ${shlexQuote(serviceUnit)}`, {
-          ssh: spec.ssh,
-          sudo,
-          okExitCodes: "any",
-        }),
-      );
-      await ctx.run(() =>
-        checkedExec(`rm -f ${shlexQuote(key)}`, { ssh: spec.ssh, sudo }),
-      );
-      await ctx.run(() =>
-        checkedExec("systemctl daemon-reload", { ssh: spec.ssh, sudo }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      await target.exec({
+        command: `systemctl disable --now ${shlexQuote(serviceUnit)}`,
+        sudo,
+        okExitCodes: "any",
+      });
+      await target.exec({
+        command: `rm -f ${shlexQuote(key)}`,
+        sudo,
+      });
+      await target.exec({
+        command: "systemctl daemon-reload",
+        sudo,
+      });
       return { destroyed: true };
     },
   },

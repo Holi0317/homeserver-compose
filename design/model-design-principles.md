@@ -211,13 +211,20 @@ arguments in resource attributes, tags, logs, or error messages.
 ### 7. One source of truth for transport
 
 Model types describe remote resources, not transport implementations. Remote
-custom models use the shared adapter and the `@swamp/ssh` fleet. They must not
+custom models bind to the transport model: the `@swamp/ssh` fleet while the
+swamp automation is live, the `Ssh` model on the Restate stack. They must not
 create private SSH pools, invoke local SSH binaries, or duplicate
 authentication, multiplexing, and retry policy.
 
-Connection identity should be a reusable fleet/host reference. Domain options
-such as system/user mode, container name, database name, and resource paths
-remain in the owning model.
+Connection identity should be a reusable reference: a fleet/host reference on
+the swamp stack, a named connection profile from `config/ssh.yaml` on the
+Restate stack. Domain options such as system/user mode, container name,
+database name, and resource paths remain in the owning model.
+
+The transport model owns the connection configuration. A resource model names
+a profile and calls the transport model; it never reads connection details
+itself. See [`remote-execution.md`](./remote-execution.md) for the profile
+contract and the concurrency rules.
 
 ### 8. Workflows orchestrate; models do not become workflows
 

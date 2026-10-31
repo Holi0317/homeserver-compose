@@ -6,7 +6,32 @@ This document defines the stable remote transport boundary for custom model
 extensions. It is the permanent transport architecture and must not become a
 checklist of temporary migration work.
 
+Two transport owners exist, one per runtime: `@swamp/ssh` while the swamp
+automation is live, and the `Ssh` model (`src/resource/ssh.ts`) for the Restate
+stack. Both keep the same rule: the transport is a model, and domain models
+bind to it by reference instead of opening connections themselves.
+
 ## Architecture
+
+### Restate
+
+Remote-backed models follow this path:
+
+```text
+model method
+  -> domain model (`SystemdUnit`, `File`, `CaddyConfig`, ...)
+  -> `sshTarget(ctx, spec.ssh)`
+  -> `ctx.objectClient(ssh, profile)`
+  -> `Ssh` model
+  -> ssh2 transport (`src/lib/ssh.ts`)
+  -> remote host
+```
+
+The `Ssh` model is the single transport owner of the Restate stack. It owns
+the connection profiles, the host key pinning, the connection pool, the
+retry policy, and the durable execution of every remote command.
+
+### Swamp
 
 Remote-backed custom models follow this path:
 
@@ -59,6 +84,47 @@ remote:
 Transport settings such as identity, port, Tailscale, and retry policy remain in
 the fleet definition. Domain settings such as `userMode`, `unitName`, database
 name, and container name remain in the owning model.
+
+On the Restate stack the same rule holds with a different shape: the resource
+spec names a connection profile, and the profile carries the transport
+settings:
+
+```yaml
+ssh: athena            # profile name from config/ssh.yaml
+```
+
+`config/ssh.yaml` is the deployment configuration of the transport. It holds
+one entry per profile (host, port, user, pinned host key fingerprint) and the
+`defaultProfile` used by resources that name none. Profiles are configuration,
+not code: adding a host is an edit of that file, validated when it is loaded.
+
+### The `Ssh` model
+
+The `Ssh` model is a Restate virtual object. Its key is the profile name and
+its spec names the profile:
+
+```text
+Ssh/athena/exec   spec: { profile: "athena" }
+```
+
+Rules:
+
+1. The model resolves the profile itself. Only the name crosses the call
+   boundary; the connection details stay in the configuration.
+2. The resolution runs inside `ctx.run`, so the journal records which host a
+   command ran against and a replay uses the recorded profile even when the
+   configuration changed since.
+3. The remote command runs inside `ctx.run` of the `Ssh` model. A resource
+   model therefore never wraps a remote call in its own `ctx.run`; it calls
+   the `Ssh` model and the transport work is journaled there.
+4. The remote methods (`exec`, `pipeExec`, `writeFile`) are shared handlers.
+   They run concurrently for the same profile, like the connection pool they
+   use. `check` and `apply` own the profile key while they run.
+5. A resource model binds the transport with `sshTarget(ctx, spec.ssh)`. The
+   helper hides the client construction; the dependency on the `Ssh` model
+   stays visible in the invocation graph.
+6. A profile that is not configured fails permanently with a message that
+   names the configured profiles.
 
 ### Keep the adapter API smaller than Swamp's context
 

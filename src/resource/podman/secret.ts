@@ -1,8 +1,9 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../../lib/model.ts";
-import { pipeOpSecretIntoSsh, verifyOpReference } from "../../lib/secrets.ts";
-import { checkedExec, shlexQuote, TransportNameSchema } from "../../lib/ssh.ts";
+import { verifyOpReference } from "../../lib/secrets.ts";
+import { shlexQuote } from "../../lib/ssh.ts";
+import { sshTarget } from "../ssh.ts";
 
 /**
  * Podman secret resource kind. Port of the swamp-era
@@ -19,7 +20,8 @@ const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from 1Password
 export const PodmanSecretSpecSchema = z.strictObject({
   /** 1Password reference resolved locally on the laptop via `op read`. */
   opReference: z.string().min(1),
-  ssh: TransportNameSchema.optional(),
+  /** Name of the SSH connection profile. */
+  ssh: z.string().min(1).optional(),
   sudo: z.boolean().optional(),
   preventDestroy: z.boolean().optional(),
 });
@@ -47,13 +49,12 @@ export const podmanSecret = defineModel({
   check: {
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretCheckResult> => {
       await verifyOpReference(ctx, spec.opReference);
-      const inspected = await ctx.run(() =>
-        checkedExec(`podman secret inspect ${shlexQuote(key)}`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo ?? false,
-          okExitCodes: "any",
-        }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      const inspected = await target.exec({
+        command: `podman secret inspect ${shlexQuote(key)}`,
+        sudo: spec.sudo ?? false,
+        okExitCodes: "any",
+      });
       const exists = inspected.exitCode === 0;
       return {
         converged: exists,
@@ -69,14 +70,15 @@ export const podmanSecret = defineModel({
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretApplyResult> => {
       const sudo = spec.sudo ?? false;
       await verifyOpReference(ctx, spec.opReference);
+      const target = sshTarget(ctx, spec.ssh);
 
       // Keep op's value in the pipe; only Podman's non-secret ID is returned.
-      const secretId = await pipeOpSecretIntoSsh(
-        ctx,
-        spec.opReference,
-        `podman secret create --replace ${shlexQuote(key)} -`,
-        { ssh: spec.ssh, sudo, timeoutSec: 120 },
-      );
+      const secretId = await target.pipeExec({
+        localPrefix: `op read ${JSON.stringify(spec.opReference)} | tr -d '\\r\\n'`,
+        command: `podman secret create --replace ${shlexQuote(key)} -`,
+        sudo,
+        timeoutSec: 120,
+      });
       if (secretId.exitCode !== 0 || secretId.stdout.trim() === "") {
         throw new Error(
           `podman secret create --replace failed: ${secretId.stderr.trim()}`,
@@ -92,13 +94,12 @@ export const podmanSecret = defineModel({
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${key}`);
       }
-      await ctx.run(() =>
-        checkedExec(`podman secret rm ${shlexQuote(key)}`, {
-          ssh: spec.ssh,
-          sudo: spec.sudo ?? false,
-          okExitCodes: "any",
-        }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      await target.exec({
+        command: `podman secret rm ${shlexQuote(key)}`,
+        sudo: spec.sudo ?? false,
+        okExitCodes: "any",
+      });
       return { destroyed: true };
     },
   },

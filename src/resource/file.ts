@@ -2,13 +2,8 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../lib/model.ts";
-import {
-  checkedExec,
-  shlexQuote,
-  TransportNameSchema,
-  writeSftpFile,
-  type TransportName,
-} from "../lib/ssh.ts";
+import { shlexQuote } from "../lib/ssh.ts";
+import { sshTarget, type SshTarget } from "./ssh.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
  * swamp remote-ssh uploadFile activity. Object key = remote path.
@@ -22,7 +17,8 @@ const PREVENT_DESTROY_DEFAULT = false;
 export const FileSpecSchema = z.strictObject({
   /** Exact desired content. */
   content: z.string(),
-  ssh: TransportNameSchema.optional(),
+  /** Name of the SSH connection profile. */
+  ssh: z.string().min(1).optional(),
   sudo: z.boolean().optional(),
   mode: z.string().optional(),
   /** Terraform-style guard honored by destroy; instance may raise it. */
@@ -51,12 +47,12 @@ function sha256(content: string): string {
 }
 
 async function remoteDigest(
+  target: SshTarget,
   path: string,
   sudo: boolean,
-  ssh?: TransportName,
 ): Promise<string | null> {
-  const result = await checkedExec(`sha256sum ${shlexQuote(path)}`, {
-    ssh,
+  const result = await target.exec({
+    command: `sha256sum ${shlexQuote(path)}`,
     sudo,
     okExitCodes: "any",
     timeoutSec: 60,
@@ -71,9 +67,8 @@ export const file = defineModel({
 
   check: {
     handler: async ({ ctx, key, spec }): Promise<FileCheckResult> => {
-      const observed = await ctx.run(() =>
-        remoteDigest(key, spec.sudo ?? false, spec.ssh),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      const observed = await remoteDigest(target, key, spec.sudo ?? false);
       const converged = observed === sha256(spec.content);
       return { converged, observed: { digest: observed } };
     },
@@ -85,31 +80,26 @@ export const file = defineModel({
       const mode = spec.mode ?? "0644";
       const path = key;
       const wanted = sha256(spec.content);
-      const observed = await ctx.run(() => remoteDigest(path, sudo, spec.ssh));
+      const target = sshTarget(ctx, spec.ssh);
+      const observed = await remoteDigest(target, path, sudo);
       if (observed === wanted) {
         return { changed: false, digest: wanted };
       }
 
-      await ctx.run(async () => {
-        // SFTP stages content remotely before sudo mv + chmod. The post-mv
-        // digest check catches incomplete or otherwise corrupted uploads.
-        const staging = `/tmp/lab-upload-${crypto.randomUUID().slice(0, 8)}`;
-        await writeSftpFile(staging, spec.content, { ssh: spec.ssh });
-        const inner =
-          `mv -f ${shlexQuote(staging)} ${shlexQuote(path)} && ` +
-          `chmod ${mode} ${shlexQuote(path)}`;
-        await checkedExec(inner, {
-          ssh: spec.ssh,
-          sudo,
-          timeoutSec: 120,
-        });
-        const digest = await remoteDigest(path, sudo, spec.ssh);
-        if (digest !== wanted) {
-          throw new Error(
-            `File ${path} digest after upload ${digest} does not match ${wanted}`,
-          );
-        }
+      // The SSH model stages the content and moves it into place. The
+      // post-move digest check catches incomplete or corrupted uploads.
+      await target.writeFile({
+        path,
+        content: spec.content,
+        mode,
+        sudo,
       });
+      const digest = await remoteDigest(target, path, sudo);
+      if (digest !== wanted) {
+        throw new Error(
+          `File ${path} digest after upload ${digest} does not match ${wanted}`,
+        );
+      }
       return { changed: true, digest: wanted };
     },
   },
@@ -120,12 +110,11 @@ export const file = defineModel({
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${key}`);
       }
-      await ctx.run(() =>
-        checkedExec(`rm -f ${shlexQuote(key)}`, {
-          sudo: spec.sudo ?? false,
-          ssh: spec.ssh,
-        }),
-      );
+      const target = sshTarget(ctx, spec.ssh);
+      await target.exec({
+        command: `rm -f ${shlexQuote(key)}`,
+        sudo: spec.sudo ?? false,
+      });
       return { destroyed: true };
     },
   },
