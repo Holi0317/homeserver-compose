@@ -49,6 +49,7 @@ export interface CaddyRefreshResult {
 export interface CaddyDeployStatus {
   digest: string;
   remoteDigest: string;
+  candidatePath: string;
   activePath: string;
   serviceName: string;
   backupPath: string | null;
@@ -135,8 +136,13 @@ export const caddyConfig = defineModel({
         sudo: spec.sudo,
         okExitCodes: "any",
       });
-      const serviceAvailable =
-        loadState.exitCode === 0 && loadState.stdout.trim() !== "not-found";
+      const serviceLoadState = loadState.stdout.trim();
+      if (loadState.exitCode !== 0 || serviceLoadState.length === 0) {
+        throw new TerminalError(
+          `Failed to inspect Caddy service ${spec.serviceName}: ${loadState.stderr}`,
+        );
+      }
+      const serviceAvailable = serviceLoadState !== "not-found";
 
       let activated = false;
       let hadPrevious = false;
@@ -222,6 +228,7 @@ export const caddyConfig = defineModel({
         const status: CaddyDeployStatus = {
           digest,
           remoteDigest,
+          candidatePath,
           activePath,
           serviceName: spec.serviceName,
           backupPath: hadPrevious ? previousPath : null,
@@ -241,11 +248,16 @@ export const caddyConfig = defineModel({
               sudo: spec.sudo,
             });
             if (serviceAvailable) {
-              await target.exec({
+              const rollbackReload = await target.exec({
                 command: `systemctl reload ${svc}`,
                 sudo: spec.sudo,
                 okExitCodes: "any",
               });
+              if (rollbackReload.exitCode !== 0) {
+                throw new TerminalError(
+                  `Rollback reload failed: ${rollbackReload.stderr}`,
+                );
+              }
             }
           } catch (rollbackError) {
             throw new TerminalError(
@@ -313,7 +325,11 @@ export const caddyConfig = defineModel({
             const json = renderInventory(spec.inventory, spec.dynamicDns);
             const digest = createHash("sha256").update(json).digest("hex");
             const siteNames = (spec.inventory.sites ?? [])
-              .filter((site) => site.enabled)
+              .filter(
+                (site) =>
+                  site.enabled &&
+                  (site.public !== undefined || site.tailnet !== undefined),
+              )
               .map((site) => site.name);
             return { digest, siteNames, json };
           })

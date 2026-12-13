@@ -10,6 +10,8 @@ export const network: SystemdUnitResource = {
     ssh: "athena",
     serviceUnit: "ingress-network.service",
     sudo: true,
+    enabled: true,
+    state: "running",
     preventDestroy: true,
     content: `[Network]
 Driver=bridge

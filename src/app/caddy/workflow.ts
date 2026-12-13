@@ -1,25 +1,22 @@
 import * as restate from "@restatedev/restate-sdk";
-import { durableGate } from "../../lib/human-gate.ts";
-import { unit } from "../unit.ts";
 import { caddyConfig } from "../../resource/caddy/config.ts";
-import { podmanSecret } from "../../resource/podman/secret.ts";
 import { file } from "../../resource/file.ts";
+import { podmanSecret } from "../../resource/podman/secret.ts";
+import { unit } from "../unit.ts";
 import { cloudflareSecret } from "./cloudflare-secret.ts";
-import { imageBuild, containerfile } from "./image-build.ts";
-import { network } from "./network.ts";
-import { dataDir } from "./data-dir.ts";
 import { configDir } from "./config-dir.ts";
-import { container } from "./container.ts";
-import { tailscaleServe } from "./tailscale-serve.ts";
 import { ingressConfig } from "./config.ts";
-
-const appCaddyGate = durableGate("apply-confirmed");
+import { container } from "./container.ts";
+import { dataDir } from "./data-dir.ts";
+import { containerfile, imageBuild } from "./image-build.ts";
+import { network } from "./network.ts";
+import { tailscaleServe } from "./tailscale-serve.ts";
 
 export interface RunInput {
   /**
-   * True forces a full container restart after config apply (simulate an
-   * image change); default mirrors the swamp DAG, which does not restart
-   * caddy when its unit content is unchanged — the reload does the work.
+   * True forces a full container restart after config apply (for example,
+   * after an image change). Otherwise the config apply reloads Caddy without
+   * restarting its container, matching the Swamp DAG.
    */
   restartContainer: boolean;
 }
@@ -29,15 +26,13 @@ export interface RunSummary {
   appliedRemoteDigest: string;
   containerRestarted: boolean;
   imageRebuilt: boolean;
+  tailscaleServeReloaded: boolean;
 }
 
 /**
- * Port of workflows/workflow-app-caddy.yaml — hand-written sequential
- * convergence shadowing the swamp DAG order (shared roots first, image
- * build sidechain, then the human gate, config write + reload chain,
- * container, tailscale-serve). The gate stands in for the planned
- * Tailscale re-auth pause: run() suspends on the un-resolved durable
- * promise until `AppCaddy/{key}/confirm` is posted to the ingress.
+ * Port of workflows/workflow-app-caddy.yaml: shared roots and the image-build
+ * sidechain, followed by config validation/activation/reload, the container,
+ * and Tailscale Serve apply/reload.
  */
 export const appCaddy = restate.workflow({
   name: "AppCaddy",
@@ -46,48 +41,42 @@ export const appCaddy = restate.workflow({
       ctx: restate.WorkflowContext,
       input: RunInput,
     ): Promise<RunSummary> => {
-      // Shared roots (swamp DAG: ingress-network, data-dir, secret, config-dir).
-      await unit(ctx, network).apply({ action: "start" });
-      await unit(ctx, dataDir).apply({ action: "start" });
+      await unit(ctx, network).apply({});
+      await unit(ctx, dataDir).apply({});
       await ctx.objectClient(podmanSecret, cloudflareSecret.key).apply({
         spec: cloudflareSecret.spec,
       });
-      await unit(ctx, configDir).apply({ action: "start" });
+      await unit(ctx, configDir).apply({});
 
-      // Image-build sidechain: refresh the build context file, then
-      // rebuild (swamp: caddy-build-context -> install -> image-build
-      // apply -> image-refresh RESTART).
       await ctx.objectClient(file, containerfile.key).apply({
         spec: containerfile.spec,
       });
-      await unit(ctx, imageBuild).apply({ force: true, action: "restart" });
+      const rebuilt = await unit(ctx, imageBuild).apply({
+        action: "restart",
+        force: true,
+      });
 
-      // Human gate (Tailscale re-auth stand-in).
-      await appCaddyGate.wait(ctx);
-
-      // Config write + reload chain.
       const config = ctx.objectClient(caddyConfig, ingressConfig.key);
       const rendered = await config.render({ spec: ingressConfig.spec });
       const deployment = await config.apply({ spec: ingressConfig.spec });
 
-      // Container + tailscale-serve.
       const appliedContainer = await unit(ctx, container).apply({
         action: input.restartContainer ? "restart" : "start",
+        force: input.restartContainer,
       });
-      await unit(ctx, tailscaleServe).apply({ action: "reload" });
+      await unit(ctx, tailscaleServe).apply({});
+      const reloaded = await unit(ctx, tailscaleServe).apply({
+        action: "reload",
+        force: true,
+      });
 
       return {
         digest: rendered.digest,
         appliedRemoteDigest: deployment.remoteDigest,
         containerRestarted: appliedContainer.action === "restart",
-        imageRebuilt: true,
+        imageRebuilt: rebuilt.action === "restart",
+        tailscaleServeReloaded: reloaded.action === "reload",
       };
-    },
-
-    /** Resolve the human gate (called manually over HTTP ingress). */
-    confirm: async (ctx: restate.WorkflowSharedContext) => {
-      await appCaddyGate.resolve(ctx);
-      return { resolved: true };
     },
   },
 });
