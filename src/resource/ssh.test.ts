@@ -216,6 +216,7 @@ test("the remote methods are registered as shared handlers", () => {
   assert.equal(handlerKind(routes.object.exec), 2);
   assert.equal(handlerKind(routes.object.pipeExec), 2);
   assert.equal(handlerKind(routes.object.writeFile), 2);
-  assert.equal(handlerKind(routes.object.check), 1);
+  assert.equal(handlerKind(routes.object.refresh), 1);
   assert.equal(handlerKind(routes.object.apply), 1);
+  assert.equal(handlerKind(routes.object.status), 2);
 });

@@ -119,7 +119,7 @@ Rules:
    the `Ssh` model and the transport work is journaled there.
 4. The remote methods (`exec`, `pipeExec`, `writeFile`) are shared handlers.
    They run concurrently for the same profile, like the connection pool they
-   use. `check` and `apply` own the profile key while they run.
+   use. `refresh` and `apply` own the profile key while they run.
 5. A resource model binds the transport with `sshTarget(ctx, spec.ssh)`. The
    helper hides the client construction; the dependency on the `Ssh` model
    stays visible in the invocation graph.

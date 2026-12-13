@@ -36,7 +36,7 @@ test("model invocation encodes path keys and sends the supplied JSON", async () 
       "model",
       "File",
       "/etc/systemd/system/httpbin.container",
-      "check",
+      "refresh",
       "--input",
       JSON.stringify(input),
       "--ingress-url",
@@ -48,7 +48,7 @@ test("model invocation encodes path keys and sends the supplied JSON", async () 
   assert.equal(code, 0);
   assert.equal(
     String(requests[0]?.input),
-    "http://restate.test:8080/restate/call/File/%2Fetc%2Fsystemd%2Fsystem%2Fhttpbin.container/check",
+    "http://restate.test:8080/restate/call/File/%2Fetc%2Fsystemd%2Fsystem%2Fhttpbin.container/refresh",
   );
   assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), input);
   assert.deepEqual(JSON.parse(io.stdout.join("")), { converged: true });

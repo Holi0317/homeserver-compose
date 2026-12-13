@@ -50,17 +50,22 @@ Stack and decisions (POC = `lab-vwd.1`):
 - **Model services**: each resource kind is an explicit Restate virtual object;
   instances are keyed by resource identity and retain state in object KV.
   Define resources with `defineModel`: the model declares the object name, the
-  Zod schema of the desired resource spec, and the lifecycle handlers —
-  `check` and `apply` are required, `destroy` is optional, extra handlers live
-  under `methods`. Every handler receives `{ctx, key, spec, args}`; the
+  Zod schema of the desired resource spec, a safe spec projection for
+  snapshots, and the lifecycle handlers — `refresh` and `apply` are required,
+  `destroy` is optional, extra handlers live under `methods`. Every handler
+  receives `{ctx, key, spec, args}`; the
   Restate input of a method is `{spec, ...args}`, and `args` is absent when
   the method declares no args schema. `description`, `metadata`, and Restate
   object options are forwarded to the Restate object and handlers.
   A custom method may declare `kind: "shared"`: shared handlers run
   concurrently for the same object key instead of queueing behind each other,
   and they cannot write object state. The lifecycle handlers stay exclusive.
-  Handlers retain strict Zod validation and model-owned durable execution; the
-  helper does not impose convergence, state, or destruction semantics.
+  Handlers retain strict Zod validation and model-owned durable execution.
+  Refresh records the latest safe desired-spec projection and observed state;
+  apply records its outcome and performs a post-apply refresh. The generated
+  shared `status` handler reads this `resource/current` snapshot without
+  remote I/O, and successful destroy removes it. Resource-specific KV remains
+  under the owning model.
 - **Activities and gates**: `src/resource/ssh.ts` is the SSH model; the
   remote operations of the `Ssh` model run inside its own `ctx.run`, so every
   remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
@@ -82,7 +87,8 @@ and inspect invocation status:
 
 ```sh
 pnpm lab --help
-pnpm lab model File /etc/example.conf check --input-file ./file-spec.json
+pnpm lab model File /etc/example.conf refresh --input-file ./file-spec.json
+pnpm lab model File /etc/example.conf status
 pnpm lab workflow AppCaddy caddy-deploy-20261016 --input '{"restartContainer":false}'
 pnpm lab runs
 pnpm lab status <invocation-id>
@@ -90,6 +96,16 @@ pnpm lab status <invocation-id>
 
 Workflow `run` handlers are submitted asynchronously by default and return an
 invocation ID; use `--wait` to wait for a result. A workflow ID is single-use.
-Model `check` handlers are read-only convergence checks; the CLI does not
+Model `refresh` handlers do not mutate the remote resource, but they update the
+persistent snapshot; `status` only reads its last observation. The CLI does not
 generate an apply plan. Set `LAB_INGRESS_URL` and `LAB_ADMIN_URL` to override
 the local Restate endpoints.
+
+List every resource that has a snapshot through Restate introspection:
+
+```sh
+restate sql "SELECT service_name, service_key, value_utf8 FROM state WHERE key = 'resource/current';"
+```
+
+Virtual-object snapshots are retained indefinitely. Models must redact secret
+spec fields and stored errors rather than persisting raw invocation content.

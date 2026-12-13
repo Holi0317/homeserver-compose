@@ -24,7 +24,7 @@ import { sshProfileRegistry, type SshProfileRegistry } from "../config/ssh.ts";
  *
  * The remote methods are shared handlers. They run concurrently for the same
  * profile, like the connection pool they use, and they never write object
- * state. `check` and `apply` own the key while they run.
+ * state. `refresh` and `apply` own the key while they run.
  */
 
 /** Spec of the model: the name of the configured connection profile. */
@@ -171,18 +171,22 @@ export function createSshModel(
   const ssh = defineModel({
     name: "Ssh",
     spec: SshSpecSchema,
+    snapshotSpec: (spec) => ({ ...spec }),
     description:
       "SSH transport: resolves a configured connection profile and runs remote commands.",
 
-    check: {
-      handler: async ({ ctx, spec }): Promise<SshProbeResult> => {
+    refresh: {
+      handler: async ({ ctx, spec }) => {
         const profile = await resolveProfile(ctx, spec.profile);
         await ctx.run("probe", () => transport.probe(profile));
         return {
-          host: profile.host,
-          user: profile.user,
-          reachable: true,
-          hostKeyVerified: true,
+          converged: true,
+          observed: {
+            host: profile.host,
+            user: profile.user,
+            reachable: true,
+            hostKeyVerified: true,
+          },
         };
       },
     },

@@ -1,6 +1,6 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../../lib/model.ts";
+import { defineModel, modelErrorMessage } from "../../lib/model.ts";
 import { verifyOpReference } from "../../lib/secrets.ts";
 import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget } from "../ssh.ts";
@@ -28,7 +28,7 @@ export const PodmanSecretSpecSchema = z.strictObject({
 
 export type PodmanSecretSpec = z.input<typeof PodmanSecretSpecSchema>;
 
-export interface PodmanSecretCheckResult {
+export interface PodmanSecretRefreshResult {
   converged: boolean;
   observed: { exists: boolean; note: string };
 }
@@ -45,9 +45,12 @@ export interface PodmanSecretResource {
 export const podmanSecret = defineModel({
   name: "PodmanSecret",
   spec: PodmanSecretSpecSchema,
+  // Only the 1Password reference is stored; its resolved value never is.
+  snapshotSpec: (spec) => ({ ...spec }),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.opReference]),
 
-  check: {
-    handler: async ({ ctx, key, spec }): Promise<PodmanSecretCheckResult> => {
+  refresh: {
+    handler: async ({ ctx, key, spec }): Promise<PodmanSecretRefreshResult> => {
       await verifyOpReference(ctx, spec.opReference);
       const target = sshTarget(ctx, spec.ssh);
       const inspected = await target.exec({

@@ -37,7 +37,7 @@ export interface CaddyRenderResult {
   siteNames: string[];
 }
 
-export interface CaddyCheckResult {
+export interface CaddyRefreshResult {
   converged: boolean;
   observed: {
     rendered: string | null;
@@ -68,9 +68,11 @@ type RenderedConfig = z.infer<typeof RenderedConfigSchema>;
 export const caddyConfig = defineModel({
   name: "CaddyConfig",
   spec: CaddyConfigSpecSchema,
+  // Rendered configuration is already durable under config/* in this object.
+  snapshotSpec: (spec) => ({ ...spec }),
 
-  check: {
-    handler: async ({ ctx, spec }): Promise<CaddyCheckResult> => {
+  refresh: {
+    handler: async ({ ctx, spec }): Promise<CaddyRefreshResult> => {
       const current = await ctx.get<RenderedConfig>("config/current");
       const svc = shlexQuote(spec.serviceName);
       const activePath = `${spec.configDirectory}/caddy.json`;

@@ -7,6 +7,7 @@ import { file } from "../file.ts";
 import {
   serviceUnitFor,
   systemdUnit,
+  SystemdUnitSpecSchema,
   unitFilePath,
   type SystemdUnitSpec,
 } from "./unit.ts";
@@ -24,18 +25,28 @@ interface FileCall {
 function fakeContext(
   options: {
     fileChanged?: boolean;
+    fileError?: boolean;
     exec?: (command: string) => { stdout?: string; exitCode?: number };
   } = {},
 ) {
   const commands: ExecCall[] = [];
   const files: FileCall[] = [];
+  const state = new Map<string, unknown>();
   const ctx = {
     key: "httpbin.container",
+    date: { now: async () => Date.UTC(2026, 0, 1) },
+    get: async (name: string) => state.get(name) ?? null,
+    set: (name: string, value: unknown) => state.set(name, value),
+    clear: (name: string) => state.delete(name),
     objectClient(service: unknown, key: string) {
       if (service === file) {
         return {
           apply: async (input: { spec: unknown }) => {
             files.push({ key, spec: input.spec });
+            if (options.fileError) {
+              const content = SystemdUnitSpecSchema.parse(input.spec).content;
+              throw new Error(`upload failed for ${content}`);
+            }
             return { changed: options.fileChanged ?? false, digest: "digest" };
           },
         };
@@ -103,11 +114,14 @@ test("quadlet apply converges enablement and running state without content drift
       "systemctl daemon-reload",
       `install -d -m 0755 ${shlexQuote("/etc/systemd/system/multi-user.target.wants")} && ln -sfn ${shlexQuote("/run/systemd/generator/httpbin.service")} ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
       `systemctl start ${shlexQuote("httpbin.service")}`,
+      `cat ${shlexQuote("/etc/containers/systemd/httpbin.container")}`,
+      `systemctl show ${shlexQuote("httpbin.service")} --property=LoadState,ActiveState,UnitFileState`,
+      `test -L ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
     ],
   );
 });
 
-test("unit check includes declared enablement and active state", async () => {
+test("unit refresh includes declared enablement and active state", async () => {
   const content = "[Service]\nType=oneshot\n";
   const spec: SystemdUnitSpec = {
     content,
@@ -135,9 +149,32 @@ test("unit check includes declared enablement and active state", async () => {
     },
   });
 
-  const before = await routes.object.check(converged.ctx, { spec });
-  const after = await routes.object.check(drifted.ctx, { spec });
+  const before = await routes.object.refresh(converged.ctx, { spec });
+  const after = await routes.object.refresh(drifted.ctx, { spec });
 
   assert.equal(before.converged, true);
   assert.equal(after.converged, false);
+});
+
+test("unit snapshots redact content and sanitize nested apply failures", async () => {
+  const content = "[Service]\nEnvironment=SECRET=do-not-persist\n";
+  const spec: SystemdUnitSpec = { content };
+  const { ctx } = fakeContext({ fileError: true });
+
+  await assert.rejects(
+    () => routes.object.apply(ctx, { spec }),
+    /do-not-persist/,
+  );
+
+  const snapshot = await routes.object.status(ctx);
+  assert.ok(snapshot);
+  const safeSpec: unknown = snapshot.desired.spec;
+  assert.ok(safeSpec && typeof safeSpec === "object");
+  assert.equal("content" in safeSpec, false);
+  assert.ok("contentDigest" in safeSpec);
+  assert.match(String(safeSpec.contentDigest), /^[a-f0-9]{64}$/);
+  assert.equal(snapshot.observation, null);
+  assert.equal(snapshot.lastApply?.status, "failed");
+  assert.match(snapshot.lastApply.error ?? "", /\[redacted\]/);
+  assert.doesNotMatch(JSON.stringify(snapshot), /do-not-persist/);
 });

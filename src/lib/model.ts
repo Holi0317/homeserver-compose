@@ -1,8 +1,61 @@
+import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 
 export type ModelContext = Pick<restate.ObjectContext, "run">;
+
+/** Reserved object-state key used for resource inventory and inspection. */
+export const RESOURCE_STATE_KEY = "resource/current";
+
+/** Latest desired, observed, and apply state of one resource instance. */
+export interface ResourceSnapshot<
+  Spec = unknown,
+  Observed = unknown,
+  ApplyResult = unknown,
+> {
+  schemaVersion: 1;
+  desired: {
+    /** Model-defined safe projection; not an implicit input to apply. */
+    spec: Spec;
+    specDigest: string;
+    recordedAt: string;
+  };
+  observation: {
+    /** Identifies the desired spec this observation was evaluated against. */
+    specDigest: string;
+    observed: Observed;
+    converged: boolean;
+    observedAt: string;
+  } | null;
+  lastApply: {
+    status: "succeeded" | "failed";
+    finishedAt: string;
+    result?: ApplyResult;
+    error?: string;
+  } | null;
+}
+
+/** Result required from a resource refresh handler. */
+export interface ModelRefreshResult<Observed = unknown> {
+  converged: boolean;
+  observed: Observed;
+}
+
+/**
+ * Format an error for durable inspection, removing model-supplied secrets.
+ * Stack traces are deliberately excluded because they may contain arguments.
+ */
+export function modelErrorMessage(
+  error: unknown,
+  sensitiveValues: Array<string | undefined> = [],
+): string {
+  let message = error instanceof Error ? error.message : String(error);
+  for (const value of sensitiveValues) {
+    if (value) message = message.replaceAll(value, "[redacted]");
+  }
+  return message;
+}
 
 /** Zod object schema for the per-invocation arguments of one method. */
 export type ModelArgsSchema = z.ZodObject<any, any>;
@@ -180,22 +233,24 @@ type CustomHandlers<Spec extends z.ZodType, Methods> = [string] extends [
 
 type ModelHandlers<
   Spec extends z.ZodType,
-  CheckArgs extends ModelArgsSchema | undefined,
-  CheckOut,
+  RefreshOut extends ModelRefreshResult | Promise<ModelRefreshResult>,
   ApplyArgs extends ModelArgsSchema | undefined,
   ApplyOut,
   DestroyArgs extends ModelArgsSchema | undefined,
   DestroyOut,
   Methods,
 > = {
-  check: RestateHandler<Spec, CheckArgs, CheckOut>;
+  refresh: RestateHandler<Spec, undefined, RefreshOut>;
   apply: RestateHandler<Spec, ApplyArgs, ApplyOut>;
+  status: (
+    ctx: restate.ObjectSharedContext,
+  ) => Promise<ResourceSnapshot | null>;
 } & (DestroyOut extends DestroyAbsent
   ? unknown
   : { destroy: RestateHandler<Spec, DestroyArgs, DestroyOut> }) &
   CustomHandlers<Spec, Methods>;
 
-const RESERVED_METHODS = ["check", "apply", "destroy"] as const;
+const RESERVED_METHODS = ["refresh", "apply", "destroy", "status"] as const;
 
 /**
  * Build the Restate input schema of one method: the strict spec envelope
@@ -251,38 +306,58 @@ function parseInput(schema: z.ZodObject<any, any>, input: unknown): unknown {
 }
 
 /**
- * Wrap a model method into a Restate handler.
- *
- * The input is parsed synchronously: specs can carry file content that is
- * already part of the invocation, and parsing must not journal a second copy
- * of it.
+ * Prepare a model method so custom handlers and lifecycle wrappers share the
+ * same strict input parsing. Apply uses the prepared refresh invocation
+ * directly after mutation; calling the same object through Restate would
+ * deadlock behind its own exclusive handler.
  */
-function toRestateHandler<
+function prepareMethod<
   Spec extends z.ZodType,
   Args extends ModelArgsSchema | undefined,
   Out,
->(spec: Spec, method: ModelMethod<Spec, Args, Out>): WrappedHandler {
+>(spec: Spec, method: ModelMethod<Spec, Args, Out>) {
   const schema = envelopeSchema(spec, method.args);
   const argKeys = method.args ? Object.keys(method.args.shape) : [];
   const invoke = method.handler as (
     input: ModelMethodContext<z.output<Spec>, Args>,
   ) => Out;
+  return {
+    parse(
+      ctx: restate.ObjectContext | restate.ObjectSharedContext,
+      input: unknown,
+    ): ModelMethodContext<z.output<Spec>, Args> {
+      // Parse synchronously: specs can carry file content already present in
+      // the invocation, and parsing must not journal a second copy.
+      const parsed = parseInput(schema, input) as Record<string, unknown>;
+      const args =
+        argKeys.length === 0
+          ? undefined
+          : Object.fromEntries(argKeys.map((key) => [key, parsed[key]]));
+      return {
+        ctx,
+        key: ctx.key,
+        spec: parsed.spec as z.output<Spec>,
+        ...(args === undefined ? {} : { args }),
+      } as ModelMethodContext<z.output<Spec>, Args>;
+    },
+    async invoke(
+      call: ModelMethodContext<z.output<Spec>, Args>,
+    ): Promise<Awaited<Out>> {
+      return await invoke(call);
+    },
+  };
+}
+
+function toRestateHandler<
+  Spec extends z.ZodType,
+  Args extends ModelArgsSchema | undefined,
+  Out,
+>(spec: Spec, method: ModelMethod<Spec, Args, Out>): WrappedHandler {
+  const prepared = prepareMethod(spec, method);
   return async (
     ctx: restate.ObjectContext | restate.ObjectSharedContext,
     input: unknown,
-  ) => {
-    const parsed = parseInput(schema, input) as Record<string, unknown>;
-    const args =
-      argKeys.length === 0
-        ? undefined
-        : Object.fromEntries(argKeys.map((key) => [key, parsed[key]]));
-    return await invoke({
-      ctx,
-      key: ctx.key,
-      spec: parsed.spec as z.output<Spec>,
-      ...(args === undefined ? {} : { args }),
-    } as ModelMethodContext<z.output<Spec>, Args>);
-  };
+  ) => await prepared.invoke(prepared.parse(ctx, input));
 }
 
 /**
@@ -307,29 +382,24 @@ export function modelRoutes<Name extends string, Handlers>(
 }
 
 /**
- * Define a Restate resource object.
+ * Define a Restate resource object with a persistent inspection snapshot.
  *
- * The model owns the resource contract: the object name, the Zod schema of
- * the desired resource spec, and the lifecycle handlers. `check` and `apply`
- * are required, `destroy` is optional, and extra handlers live under
- * `methods`.
+ * Refresh and apply receive an explicit desired spec. Both record its safe
+ * projection before remote work; successful operations also record actual
+ * observations. Apply invokes refresh directly after mutation so its status
+ * never assumes that a successful mutation means convergence. Destroy clears
+ * only the standard snapshot, preserving resource-specific object state.
  *
- * Every method receives `{ ctx, key, spec, args }`. `spec` is the validated
- * resource spec; `args` are the validated per-invocation arguments and are
- * absent when the method declares no `args` schema. The Restate input of a
- * method is `{ spec, ...args }`.
- *
- * A custom method may declare `kind: "shared"`. Shared handlers run
- * concurrently with the other shared handlers of the same object key instead
- * of queueing behind them, and they cannot write object state. The lifecycle
- * handlers `check`, `apply` and `destroy` are always exclusive.
+ * The generated shared status handler returns the last snapshot without
+ * remote I/O. Custom methods retain the normal `{ spec, ...args }` envelope;
+ * lifecycle refresh/apply/destroy handlers are always exclusive.
  */
 export function defineModel<
   const Name extends string,
   Spec extends z.ZodType,
   Methods extends ModelMethods<Spec>,
-  CheckArgs extends ModelArgsSchema | undefined = undefined,
-  CheckOut = unknown,
+  RefreshOut extends ModelRefreshResult | Promise<ModelRefreshResult> =
+    ModelRefreshResult,
   ApplyArgs extends ModelArgsSchema | undefined = undefined,
   ApplyOut = unknown,
   DestroyArgs extends ModelArgsSchema | undefined = undefined,
@@ -339,17 +409,23 @@ export function defineModel<
   name: Name;
   /** Zod schema of the desired resource spec. */
   spec: Spec;
+  /** Safe spec projection persisted indefinitely in object KV. */
+  snapshotSpec: (spec: z.output<Spec>) => unknown;
+  /** Optional projection for apply results that contain sensitive data. */
+  snapshotApplyResult?: (result: Awaited<ApplyOut>) => unknown;
+  /** Sanitize an apply failure before persisting it. */
+  snapshotError?: (error: unknown, spec: z.output<Spec>) => string;
   /** Human-readable description, forwarded to the Restate object. */
   description?: string;
   /** Arbitrary key/value metadata, forwarded to the Restate object. */
   metadata?: Record<string, string>;
   /** Restate object options, forwarded as-is. */
   options?: restate.ObjectOptions;
-  /** Report whether the resource is converged. */
-  check: ExclusiveModelMethod<Spec, CheckArgs, CheckOut>;
+  /** Read actual state without remote mutation and record the observation. */
+  refresh: ExclusiveModelMethod<Spec, undefined, RefreshOut>;
   /** Converge the resource onto the desired spec. */
   apply: ExclusiveModelMethod<Spec, ApplyArgs, ApplyOut>;
-  /** Remove the resource owned by the model. */
+  /** Remove the resource owned by the model and its live snapshot. */
   destroy?: ExclusiveModelMethod<Spec, DestroyArgs, DestroyOut>;
   /** Additional handlers of the resource. */
   methods?: Methods;
@@ -357,8 +433,7 @@ export function defineModel<
   Name,
   ModelHandlers<
     Spec,
-    CheckArgs,
-    CheckOut,
+    RefreshOut,
     ApplyArgs,
     ApplyOut,
     DestroyArgs,
@@ -372,6 +447,107 @@ export function defineModel<
       throw new Error(`Model method '${reserved}' is reserved`);
     }
   }
+
+  const refresh = prepareMethod(definition.spec, definition.refresh);
+  const apply = prepareMethod(definition.spec, definition.apply);
+  const destroy = definition.destroy
+    ? prepareMethod(definition.spec, definition.destroy)
+    : undefined;
+
+  const now = async (ctx: restate.ObjectContext) =>
+    new Date(await ctx.date.now()).toISOString();
+  const specDigest = (spec: z.output<Spec>) =>
+    createHash("sha256").update(JSON.stringify(spec)).digest("hex");
+  const recordDesired = async (
+    ctx: restate.ObjectContext,
+    spec: z.output<Spec>,
+  ): Promise<ResourceSnapshot> => {
+    const current = await ctx.get<ResourceSnapshot>(RESOURCE_STATE_KEY);
+    const snapshot: ResourceSnapshot = {
+      schemaVersion: 1,
+      desired: {
+        spec: definition.snapshotSpec(spec),
+        specDigest: specDigest(spec),
+        recordedAt: await now(ctx),
+      },
+      observation: current?.observation ?? null,
+      lastApply: current?.lastApply ?? null,
+    };
+    ctx.set(RESOURCE_STATE_KEY, snapshot);
+    return snapshot;
+  };
+  const withObservation = (
+    snapshot: ResourceSnapshot,
+    spec: z.output<Spec>,
+    result: ModelRefreshResult,
+    observedAt: string,
+  ): ResourceSnapshot => ({
+    ...snapshot,
+    observation: {
+      specDigest: specDigest(spec),
+      observed: result.observed,
+      converged: result.converged,
+      observedAt,
+    },
+  });
+
+  const refreshHandler: ExclusiveWrappedHandler = async (ctx, input) => {
+    const call = refresh.parse(ctx, input);
+    const snapshot = await recordDesired(ctx, call.spec);
+    const result = await refresh.invoke(call);
+    ctx.set(
+      RESOURCE_STATE_KEY,
+      withObservation(snapshot, call.spec, result, await now(ctx)),
+    );
+    return result;
+  };
+
+  const applyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
+    const call = apply.parse(ctx, input);
+    const snapshot = await recordDesired(ctx, call.spec);
+    try {
+      const result = await apply.invoke(call);
+      const refreshed = await refresh.invoke({
+        ctx,
+        key: ctx.key,
+        spec: call.spec,
+      });
+      const finishedAt = await now(ctx);
+      ctx.set(RESOURCE_STATE_KEY, {
+        ...withObservation(snapshot, call.spec, refreshed, finishedAt),
+        lastApply: {
+          status: "succeeded",
+          finishedAt,
+          result: definition.snapshotApplyResult
+            ? definition.snapshotApplyResult(result)
+            : result,
+        },
+      });
+      return result;
+    } catch (error) {
+      ctx.set(RESOURCE_STATE_KEY, {
+        ...snapshot,
+        lastApply: {
+          status: "failed",
+          finishedAt: await now(ctx),
+          error: definition.snapshotError
+            ? definition.snapshotError(error, call.spec)
+            : modelErrorMessage(error),
+        },
+      });
+      throw error;
+    }
+  };
+
+  const destroyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
+    const method = destroy!;
+    const result = await method.invoke(method.parse(ctx, input));
+    ctx.clear(RESOURCE_STATE_KEY);
+    return result;
+  };
+
+  const statusHandler: SharedWrappedHandler = async (ctx) =>
+    await ctx.get<ResourceSnapshot>(RESOURCE_STATE_KEY);
 
   const withHandlerOptions = (
     method: {
@@ -396,20 +572,18 @@ export function defineModel<
   };
 
   const handlers = {
-    check: withHandlerOptions(
-      definition.check,
-      toRestateHandler(definition.spec, definition.check),
-    ),
-    apply: withHandlerOptions(
-      definition.apply,
-      toRestateHandler(definition.spec, definition.apply),
+    refresh: withHandlerOptions(definition.refresh, refreshHandler),
+    apply: withHandlerOptions(definition.apply, applyHandler),
+    status: withHandlerOptions(
+      {
+        kind: "shared",
+        description: "Read the latest resource snapshot without remote I/O",
+      },
+      statusHandler,
     ),
     ...(definition.destroy
       ? {
-          destroy: withHandlerOptions(
-            definition.destroy,
-            toRestateHandler(definition.spec, definition.destroy),
-          ),
+          destroy: withHandlerOptions(definition.destroy, destroyHandler),
         }
       : {}),
     ...Object.fromEntries(
@@ -422,8 +596,7 @@ export function defineModel<
 
   type Handlers = ModelHandlers<
     Spec,
-    CheckArgs,
-    CheckOut,
+    RefreshOut,
     ApplyArgs,
     ApplyOut,
     DestroyArgs,

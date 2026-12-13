@@ -102,8 +102,9 @@ client. Use the shared adapter described in `remote-execution.md`.
 
 Declarative resources should converge toward desired state:
 
-- `check` reports compliance without mutation;
-- `apply` performs the minimum required in-place changes;
+- `refresh` reports and records compliance without remote mutation;
+- `apply` performs the minimum required in-place changes and records a fresh
+  post-apply observation;
 - `destroy` removes state owned by the model when destruction is meaningful.
 
 Imperative operations such as `restart`, `rotate_password`, and `logs` may be
@@ -372,20 +373,27 @@ application; logical databases layer keyspace separation on top of it.
 
 ## Restate resource definition API
 
-Restate resource objects use `defineModel` from `src/lib/model.ts`. `check` and
-`apply` are required top-level lifecycle handlers; `destroy` is optional and
-top-level when the resource supports it. Put additional handlers under
-`methods`. This keeps the resource lifecycle visible without making the helper
-own method semantics.
+Restate resource objects use `defineModel` from `src/lib/model.ts`. `refresh`
+and `apply` are required top-level lifecycle handlers, `destroy` is optional
+and top-level when the resource supports it. Put additional handlers under
+`methods`.
 
 ```ts
 export const file = defineModel({
   name: "File",
   spec: FileSpecSchema,
+  snapshotSpec: ({ content, ...spec }) => ({
+    ...spec,
+    contentDigest: sha256(content),
+  }),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.content]),
   description: "File resource kind",
   metadata: { owner: "lab" },
-  check: {
-    handler: async ({ ctx, key, spec }) => ({ converged: true }),
+  refresh: {
+    handler: async ({ ctx, key, spec }) => ({
+      converged: true,
+      observed: { digest: "..." },
+    }),
   },
   apply: {
     args: FileApplyArgsSchema,
@@ -405,28 +413,65 @@ export const file = defineModel({
 - `name` supplies the Restate object name.
 - `spec` is the Zod schema of the desired resource spec. Every method receives
   the validated spec, so desired state and destroy guards live in one place.
-- `check` and `apply` are required Restate handlers; `destroy` is optional.
-- `methods` holds additional Restate handlers.
-- `description`, `metadata`, and `options` are forwarded to the Restate object;
-  `description` and `metadata` on a method are forwarded to that handler.
+- `snapshotSpec` returns a safe projection for indefinite object-KV retention.
+  Raw file/unit content, credentials, and other secrets must be omitted or
+  replaced by digests. `snapshotApplyResult` can project sensitive apply
+  results, and `snapshotError` must redact sensitive failure text.
+- `refresh` reads actual remote state without mutating it and returns
+  `{ converged, observed }`; `apply` converges the resource; `destroy` is
+  optional. Custom handlers live under `methods`.
+- `description`/`metadata`/`options` are forwarded to the Restate object and
+  handlers as appropriate.
 
-Each method receives `{ ctx, key, spec, args }`:
+Each method receives `{ ctx, key, spec, args }`. `ctx` is the Restate object
+context, `key` is the resource identity, `spec` is the validated desired spec,
+and optional `args` contain per-invocation controls such as `allowRecreate`.
+The Restate input is `{ spec, ...args }`, validated strictly.
 
-- `ctx` is the Restate object context;
-- `key` is the object key, the resource identity of the instance;
-- `spec` is the validated resource spec;
-- `args` are the validated per-invocation arguments of the method and are
-  absent when the method declares no `args` schema.
+### Persistent resource snapshots
 
-The Restate input of a method is `{ spec, ...args }`, validated strictly:
-unknown keys are rejected and the spec envelope is mandatory. Per-invocation
-consent and execution controls (for example `allowRecreate`) belong in the
-method `args`, not in the spec.
+Every refresh or apply writes `resource/current`, a versioned snapshot with:
 
-The helper only registers the handlers as a Restate virtual object. Resource
-handlers keep input validation, durable `ctx.run` boundaries, state management,
-and destructive-operation policy local. `methods` must not redefine
-`check`/`apply`/`destroy`; the helper rejects those reserved names.
+- `desired`: the safe spec projection, its digest, and the time it was
+  evaluated. This is the last requested desired state, not proof of a
+  successful apply and never an implicit input to a later apply.
+- `observation`: resource-specific observed data, convergence, observation
+  time, and the desired-spec digest it describes. A digest mismatch marks the
+  observation as stale after a newer spec or failed operation.
+- `lastApply`: success/failure, completion time, and the projected result or
+  sanitized error. Apply success alone is not convergence: the wrapper invokes
+  the refresh implementation directly after mutation and records that actual
+  post-apply observation. It must not call the same exclusive object through
+  Restate, which would deadlock.
+
+Refresh and apply are exclusive because they write state. The generated
+`status` handler is shared and returns the latest snapshot without remote I/O.
+A refresh failure leaves the previous observation and its original timestamp;
+an apply failure preserves that observation while recording the new desired
+spec and sanitized failure. Successful destroy clears only `resource/current`,
+leaving resource-specific state such as Caddy's render/deployment records
+untouched. Invocation history remains the audit trail.
+
+Virtual-object state is retained indefinitely, unlike retained invocation
+history. Do not persist raw specs or errors without considering secret
+exposure. Existing objects appear after their first refresh or apply following
+rollout.
+
+List the live inventory without a separate registry or out-of-band object keys:
+
+```sql
+SELECT service_name, service_key, value_utf8
+FROM state
+WHERE key = 'resource/current';
+```
+
+A separate catalog is justified only for an ingress-facing inventory without
+the admin API or richer indexing; a single global catalog object would add a
+hot key and cross-object consistency concerns.
+
+`methods` must not redefine `refresh`/`apply`/`destroy`/`status`; the helper
+rejects those reserved names. Resource handlers keep remote observation,
+durable `ctx.run` boundaries, and destructive-operation policy local.
 
 ## Definition of done for a new model type
 

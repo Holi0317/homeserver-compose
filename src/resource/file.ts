@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../lib/model.ts";
+import { defineModel, modelErrorMessage } from "../lib/model.ts";
 import { shlexQuote } from "../lib/ssh.ts";
 import { sshTarget, type SshTarget } from "./ssh.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
  * swamp remote-ssh uploadFile activity. Object key = remote path.
- * Status convention: apply/check return digests; the secret value rule
+ * Status convention: apply/refresh return digests; the secret value rule
  * analog is that content itself is never journaled twice (spec is journaled
  * at invocation time only).
  */
@@ -27,7 +27,7 @@ export const FileSpecSchema = z.strictObject({
 
 export type FileSpec = z.input<typeof FileSpecSchema>;
 
-export interface FileCheckResult {
+export interface FileRefreshResult {
   converged: boolean;
   observed: { digest: string | null };
 }
@@ -64,9 +64,14 @@ async function remoteDigest(
 export const file = defineModel({
   name: "File",
   spec: FileSpecSchema,
+  snapshotSpec: ({ content, ...spec }) => ({
+    ...spec,
+    contentDigest: sha256(content),
+  }),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.content]),
 
-  check: {
-    handler: async ({ ctx, key, spec }): Promise<FileCheckResult> => {
+  refresh: {
+    handler: async ({ ctx, key, spec }): Promise<FileRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
       const observed = await remoteDigest(target, key, spec.sudo ?? false);
       const converged = observed === sha256(spec.content);

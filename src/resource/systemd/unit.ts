@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../../lib/model.ts";
+import { defineModel, modelErrorMessage } from "../../lib/model.ts";
 import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget, type SshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
@@ -58,7 +59,7 @@ export interface UnitProcess {
   force?: boolean;
 }
 
-export interface UnitCheckResult {
+export interface UnitRefreshResult {
   converged: boolean;
   observed: {
     /** Unit file exists on the host and byte-matches spec content. */
@@ -180,9 +181,20 @@ async function setEnablement(
 export const systemdUnit = defineModel({
   name: "SystemdUnit",
   spec: SystemdUnitSpecSchema,
+  snapshotSpec: (spec) => {
+    const { content, ...safeSpec } = spec;
+    return {
+      ...safeSpec,
+      contentDigest:
+        content === undefined
+          ? null
+          : createHash("sha256").update(content).digest("hex"),
+    };
+  },
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.content]),
 
-  check: {
-    handler: async ({ ctx, key, spec }): Promise<UnitCheckResult> => {
+  refresh: {
+    handler: async ({ ctx, key, spec }): Promise<UnitRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
       const existing = await target.exec({
         command: `cat ${shlexQuote(unitFilePath(key))}`,
@@ -203,7 +215,7 @@ export const systemdUnit = defineModel({
         okExitCodes: "any",
         timeoutSec: 60,
       });
-      let serviceState: UnitCheckResult["observed"]["serviceState"] = null;
+      let serviceState: UnitRefreshResult["observed"]["serviceState"] = null;
       if (show.exitCode === 0) {
         const props: Record<string, string> = {};
         for (const line of show.stdout.split("\n")) {
