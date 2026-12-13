@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { modelRoutes } from "../../lib/model.ts";
 import { shlexQuote } from "../../lib/ssh.ts";
@@ -70,23 +69,20 @@ function fakeContext(
 
 const routes = modelRoutes(systemdUnit);
 
-test("unit names resolve to their real system source paths", () => {
-  assert.equal(
-    unitFilePath("httpbin.container"),
+it("unit names resolve to their real system source paths", ({ expect }) => {
+  expect(unitFilePath("httpbin.container")).toBe(
     "/etc/containers/systemd/httpbin.container",
   );
-  assert.equal(
-    unitFilePath("tailscale-serve.service"),
+  expect(unitFilePath("tailscale-serve.service")).toBe(
     "/etc/systemd/system/tailscale-serve.service",
   );
-  assert.equal(
-    unitFilePath("/srv/example.container"),
-    "/srv/example.container",
-  );
-  assert.equal(serviceUnitFor("httpbin.container"), "httpbin.service");
+  expect(unitFilePath("/srv/example.container")).toBe("/srv/example.container");
+  expect(serviceUnitFor("httpbin.container")).toBe("httpbin.service");
 });
 
-test("quadlet apply converges enablement and running state without content drift", async () => {
+it("quadlet apply converges enablement and running state without content drift", async ({
+  expect,
+}) => {
   const { ctx, commands, files } = fakeContext({ fileChanged: false });
   const spec: SystemdUnitSpec = {
     ssh: "athena",
@@ -100,28 +96,27 @@ test("quadlet apply converges enablement and running state without content drift
     spec,
   });
 
-  assert.deepEqual(result, { changed: false, action: null });
-  assert.deepEqual(files, [
+  expect(result).toEqual({ changed: false, action: null });
+  expect(files).toEqual([
     {
       key: "/etc/containers/systemd/httpbin.container",
       spec: { ssh: "athena", content: spec.content, sudo: true },
     },
   ]);
-  assert.deepEqual(
-    commands.map((call) => call.command),
-    [
-      `install -d -m 0755 ${shlexQuote("/etc/containers/systemd")}`,
-      "systemctl daemon-reload",
-      `install -d -m 0755 ${shlexQuote("/etc/systemd/system/multi-user.target.wants")} && ln -sfn ${shlexQuote("/run/systemd/generator/httpbin.service")} ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
-      `systemctl start ${shlexQuote("httpbin.service")}`,
-      `cat ${shlexQuote("/etc/containers/systemd/httpbin.container")}`,
-      `systemctl show ${shlexQuote("httpbin.service")} --property=LoadState,ActiveState,UnitFileState`,
-      `test -L ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
-    ],
-  );
+  expect(commands.map((call) => call.command)).toEqual([
+    `install -d -m 0755 ${shlexQuote("/etc/containers/systemd")}`,
+    "systemctl daemon-reload",
+    `install -d -m 0755 ${shlexQuote("/etc/systemd/system/multi-user.target.wants")} && ln -sfn ${shlexQuote("/run/systemd/generator/httpbin.service")} ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
+    `systemctl start ${shlexQuote("httpbin.service")}`,
+    `cat ${shlexQuote("/etc/containers/systemd/httpbin.container")}`,
+    `systemctl show ${shlexQuote("httpbin.service")} --property=LoadState,ActiveState,UnitFileState`,
+    `test -L ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
+  ]);
 });
 
-test("unit refresh includes declared enablement and active state", async () => {
+it("unit refresh includes declared enablement and active state", async ({
+  expect,
+}) => {
   const content = "[Service]\nType=oneshot\n";
   const spec: SystemdUnitSpec = {
     content,
@@ -152,29 +147,31 @@ test("unit refresh includes declared enablement and active state", async () => {
   const before = await routes.object.refresh(converged.ctx, { spec });
   const after = await routes.object.refresh(drifted.ctx, { spec });
 
-  assert.equal(before.converged, true);
-  assert.equal(after.converged, false);
+  expect(before.converged).toBe(true);
+  expect(after.converged).toBe(false);
 });
 
-test("unit snapshots redact content and sanitize nested apply failures", async () => {
+it("unit snapshots redact content and sanitize nested apply failures", async ({
+  expect,
+}) => {
   const content = "[Service]\nEnvironment=SECRET=do-not-persist\n";
   const spec: SystemdUnitSpec = { content };
   const { ctx } = fakeContext({ fileError: true });
 
-  await assert.rejects(
-    () => routes.object.apply(ctx, { spec }),
+  await expect(() => routes.object.apply(ctx, { spec })).rejects.toThrow(
     /do-not-persist/,
   );
 
   const snapshot = await routes.object.status(ctx);
-  assert.ok(snapshot);
-  const safeSpec: unknown = snapshot.desired.spec;
-  assert.ok(safeSpec && typeof safeSpec === "object");
-  assert.equal("content" in safeSpec, false);
-  assert.ok("contentDigest" in safeSpec);
-  assert.match(String(safeSpec.contentDigest), /^[a-f0-9]{64}$/);
-  assert.equal(snapshot.observation, null);
-  assert.equal(snapshot.lastApply?.status, "failed");
-  assert.match(snapshot.lastApply.error ?? "", /\[redacted\]/);
-  assert.doesNotMatch(JSON.stringify(snapshot), /do-not-persist/);
+  const safeSpec: unknown = snapshot?.desired.spec;
+  expect(safeSpec).toBeTypeOf("object");
+  expect(safeSpec).not.toHaveProperty("content");
+  expect(safeSpec).toHaveProperty(
+    "contentDigest",
+    expect.stringMatching(/^[a-f0-9]{64}$/),
+  );
+  expect(snapshot?.observation).toBeNull();
+  expect(snapshot?.lastApply?.status).toBe("failed");
+  expect(snapshot?.lastApply?.error ?? "").toMatch(/\[redacted\]/);
+  expect(JSON.stringify(snapshot)).not.toMatch(/do-not-persist/);
 });

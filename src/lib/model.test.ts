@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
@@ -82,78 +81,72 @@ const model = defineModel({
 
 const routes = modelRoutes(model);
 
-test("model methods receive the validated spec and the object key", async () => {
+it("model methods receive the validated spec and the object key", async ({
+  expect,
+}) => {
   const result = await routes.object.refresh(fakeContext("/etc/example.conf"), {
     spec: { name: "httpbin", replicas: 2 },
   });
 
-  assert.deepEqual(result, {
+  expect(result).toEqual({
     converged: true,
     observed: { key: "/etc/example.conf" },
     hasRun: true,
   });
 });
 
-test("model method input requires a strict spec envelope", async () => {
+it("model method input requires a strict spec envelope", async ({ expect }) => {
   const ctx = fakeContext("k");
 
-  await assert.rejects(
-    () => routes.object.refresh(ctx, invalid({ name: "httpbin" })),
-    TerminalError,
-  );
-  await assert.rejects(
-    () =>
-      routes.object.refresh(
-        ctx,
-        invalid({ spec: { name: "httpbin" }, extra: true }),
-      ),
-    /invalid model input/,
-  );
-  await assert.rejects(
-    () => routes.object.refresh(ctx, invalid({ spec: { name: "" } })),
-    /invalid model input/,
-  );
+  await expect(() =>
+    routes.object.refresh(ctx, invalid({ name: "httpbin" })),
+  ).rejects.toThrow(TerminalError);
+  await expect(() =>
+    routes.object.refresh(
+      ctx,
+      invalid({ spec: { name: "httpbin" }, extra: true }),
+    ),
+  ).rejects.toThrow(/invalid model input/);
+  await expect(() =>
+    routes.object.refresh(ctx, invalid({ spec: { name: "" } })),
+  ).rejects.toThrow(/invalid model input/);
 });
 
-test("model method args are validated and default applied", async () => {
+it("model method args are validated and default applied", async ({
+  expect,
+}) => {
   const result = await routes.object.apply(fakeContext("k"), {
     spec: { name: "httpbin" },
   });
 
-  assert.deepEqual(result, {
+  expect(result).toEqual({
     key: "k",
     name: "httpbin",
     allowRecreate: false,
     target: null,
   });
 
-  await assert.rejects(
-    () =>
-      routes.object.apply(
-        fakeContext("k"),
-        invalid({ spec: { name: "httpbin" }, allowRecreate: "yes" }),
-      ),
-    /invalid model input/,
-  );
-  await assert.rejects(
-    () =>
-      routes.object.apply(
-        fakeContext("k"),
-        invalid({ spec: { name: "httpbin" }, target: "c" }),
-      ),
-    /invalid model input/,
-  );
-  await assert.rejects(
-    () =>
-      routes.object.apply(
-        fakeContext("k"),
-        invalid({ spec: { name: "httpbin" }, unknown: true }),
-      ),
-    /invalid model input/,
-  );
+  await expect(() =>
+    routes.object.apply(
+      fakeContext("k"),
+      invalid({ spec: { name: "httpbin" }, allowRecreate: "yes" }),
+    ),
+  ).rejects.toThrow(/invalid model input/);
+  await expect(() =>
+    routes.object.apply(
+      fakeContext("k"),
+      invalid({ spec: { name: "httpbin" }, target: "c" }),
+    ),
+  ).rejects.toThrow(/invalid model input/);
+  await expect(() =>
+    routes.object.apply(
+      fakeContext("k"),
+      invalid({ spec: { name: "httpbin" }, unknown: true }),
+    ),
+  ).rejects.toThrow(/invalid model input/);
 });
 
-test("model methods without args receive no args", async () => {
+it("model methods without args receive no args", async ({ expect }) => {
   let received: Record<string, unknown> | undefined;
   const noArgs = defineModel({
     name: "NoArgsModel",
@@ -174,40 +167,39 @@ test("model methods without args receive no args", async () => {
     spec: { name: "httpbin" },
   });
 
-  assert.ok(received);
-  assert.equal("args" in received, false);
+  expect(received).not.toHaveProperty("args");
 });
 
-test("model custom methods cannot replace lifecycle handlers", () => {
-  assert.throws(
-    () =>
-      defineModel({
-        name: "InvalidModel",
-        spec: SpecSchema,
-        snapshotSpec: (spec) => ({ ...spec }),
-        refresh: {
-          handler: async () => ({ converged: true, observed: null }),
-        },
-        apply: { handler: async () => undefined },
-        methods: { refresh: { handler: async () => undefined } },
-      }),
-    /Model method 'refresh' is reserved/,
-  );
+it("model custom methods cannot replace lifecycle handlers", ({ expect }) => {
+  expect(() =>
+    defineModel({
+      name: "InvalidModel",
+      spec: SpecSchema,
+      snapshotSpec: (spec) => ({ ...spec }),
+      refresh: {
+        handler: async () => ({ converged: true, observed: null }),
+      },
+      apply: { handler: async () => undefined },
+      methods: { refresh: { handler: async () => undefined } },
+    }),
+  ).toThrow(/Model method 'refresh' is reserved/);
 });
 
-test("model object options are forwarded to restate", () => {
-  assert.equal(routes.description, "model used by the defineModel tests");
-  assert.deepEqual(routes.metadata, { owner: "lab" });
-  assert.deepEqual(routes.options, { enableLazyState: true });
+it("model object options are forwarded to restate", ({ expect }) => {
+  expect(routes.description).toBe("model used by the defineModel tests");
+  expect(routes.metadata).toEqual({ owner: "lab" });
+  expect(routes.options).toEqual({ enableLazyState: true });
 });
 
-test("model custom methods are registered next to the lifecycle handlers", async () => {
+it("model custom methods are registered next to the lifecycle handlers", async ({
+  expect,
+}) => {
   const result = await routes.object.describe(fakeContext("k"), {
     spec: { name: "httpbin" },
   });
 
-  assert.deepEqual(result, { name: "httpbin" });
-  assert.deepEqual(Object.keys(routes.object).sort(), [
+  expect(result).toEqual({ name: "httpbin" });
+  expect(Object.keys(routes.object).sort()).toEqual([
     "apply",
     "describe",
     "destroy",
@@ -216,7 +208,9 @@ test("model custom methods are registered next to the lifecycle handlers", async
   ]);
 });
 
-test("refresh persists observation and status reads it without remote work", async () => {
+it("refresh persists observation and status reads it without remote work", async ({
+  expect,
+}) => {
   let refreshCalls = 0;
   let applyCalls = 0;
   const inspected = defineModel({
@@ -242,48 +236,52 @@ test("refresh persists observation and status reads it without remote work", asy
   const inspectedRoutes = modelRoutes(inspected);
   const ctx = fakeContext("resource-a");
 
-  assert.equal(await inspectedRoutes.object.status(ctx), null);
+  expect(await inspectedRoutes.object.status(ctx)).toBe(null);
   await inspectedRoutes.object.refresh(ctx, {
     spec: { name: "httpbin", replicas: 2 },
   });
   const snapshot = await inspectedRoutes.object.status(ctx);
 
-  assert.equal(refreshCalls, 1);
-  assert.equal(applyCalls, 0);
-  assert.equal(snapshot?.schemaVersion, 1);
-  assert.deepEqual(snapshot?.desired.spec, { name: "httpbin", replicas: 2 });
-  assert.match(snapshot?.desired.specDigest ?? "", /^[a-f0-9]{64}$/);
-  assert.deepEqual(snapshot?.observation?.observed, { replicas: 2 });
-  assert.equal(snapshot?.observation?.converged, true);
-  assert.equal(snapshot?.observation?.specDigest, snapshot?.desired.specDigest);
-  assert.equal(snapshot?.lastApply, null);
+  expect(refreshCalls).toBe(1);
+  expect(applyCalls).toBe(0);
+  expect(snapshot?.schemaVersion).toBe(1);
+  expect(snapshot?.desired.spec).toEqual({ name: "httpbin", replicas: 2 });
+  expect(snapshot?.desired.specDigest ?? "").toMatch(/^[a-f0-9]{64}$/);
+  expect(snapshot?.observation?.observed).toEqual({ replicas: 2 });
+  expect(snapshot?.observation?.converged).toBe(true);
+  expect(snapshot?.observation?.specDigest).toBe(snapshot?.desired.specDigest);
+  expect(snapshot?.lastApply).toBe(null);
 
   await inspectedRoutes.object.status(ctx);
-  assert.equal(refreshCalls, 1);
+  expect(refreshCalls).toBe(1);
 });
 
-test("apply records its result and a fresh post-apply observation", async () => {
+it("apply records its result and a fresh post-apply observation", async ({
+  expect,
+}) => {
   const ctx = fakeContext("resource-a");
   const result = await routes.object.apply(ctx, {
     spec: { name: "httpbin", replicas: 3 },
   });
   const snapshot = await routes.object.status(ctx);
 
-  assert.deepEqual(result, {
+  expect(result).toEqual({
     key: "resource-a",
     name: "httpbin",
     allowRecreate: false,
     target: null,
   });
-  assert.equal(snapshot?.lastApply?.status, "succeeded");
-  assert.deepEqual(snapshot?.lastApply?.result, result);
-  assert.deepEqual(snapshot?.observation?.observed, {
+  expect(snapshot?.lastApply?.status).toBe("succeeded");
+  expect(snapshot?.lastApply?.result).toEqual(result);
+  expect(snapshot?.observation?.observed).toEqual({
     key: "resource-a",
   });
-  assert.equal(snapshot?.observation?.specDigest, snapshot?.desired.specDigest);
+  expect(snapshot?.observation?.specDigest).toBe(snapshot?.desired.specDigest);
 });
 
-test("failed apply sanitizes errors and leaves the old observation marked stale", async () => {
+it("failed apply sanitizes errors and leaves the old observation marked stale", async ({
+  expect,
+}) => {
   const secret = "new-secret-value";
   const failing = defineModel({
     name: "FailingModel",
@@ -309,33 +307,31 @@ test("failed apply sanitizes errors and leaves the old observation marked stale"
   });
   const before = await failingRoutes.object.status(ctx);
 
-  await assert.rejects(
-    () =>
-      failingRoutes.object.apply(ctx, {
-        spec: { name: secret, replicas: 2 },
-      }),
-    new RegExp(secret),
-  );
+  await expect(() =>
+    failingRoutes.object.apply(ctx, {
+      spec: { name: secret, replicas: 2 },
+    }),
+  ).rejects.toThrow(new RegExp(secret));
   const after = await failingRoutes.object.status(ctx);
 
-  assert.deepEqual(after?.desired.spec, { replicas: 2 });
-  assert.equal(after?.lastApply?.status, "failed");
-  assert.equal(after?.lastApply?.error?.includes(secret), false);
-  assert.match(after?.lastApply?.error ?? "", /\[redacted\]/);
-  assert.deepEqual(after?.observation, before?.observation);
-  assert.notEqual(after?.observation?.specDigest, after?.desired.specDigest);
+  expect(after?.desired.spec).toEqual({ replicas: 2 });
+  expect(after?.lastApply?.status).toBe("failed");
+  expect(after?.lastApply?.error?.includes(secret)).toBe(false);
+  expect(after?.lastApply?.error ?? "").toMatch(/\[redacted\]/);
+  expect(after?.observation).toEqual(before?.observation);
+  expect(after?.observation?.specDigest).not.toBe(after?.desired.specDigest);
 });
 
-test("destroy clears only the standard live snapshot", async () => {
+it("destroy clears only the standard live snapshot", async ({ expect }) => {
   const ctx = fakeContext("resource-a");
   await routes.object.refresh(ctx, { spec: { name: "httpbin" } });
   ctx.state.set("config/current", { digest: "resource-specific" });
 
   await routes.object.destroy(ctx, { spec: { name: "httpbin" } });
 
-  assert.equal(await routes.object.status(ctx), null);
-  assert.deepEqual(ctx.state.get("config/current"), {
+  expect(await routes.object.status(ctx)).toBe(null);
+  expect(ctx.state.get("config/current")).toEqual({
     digest: "resource-specific",
   });
-  assert.equal(ctx.state.has(RESOURCE_STATE_KEY), false);
+  expect(ctx.state.has(RESOURCE_STATE_KEY)).toBe(false);
 });

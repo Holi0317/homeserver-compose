@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import { it } from "vitest";
 import { runLabCli } from "./cli.ts";
 
 interface RecordedRequest {
@@ -22,7 +21,9 @@ function dependencies(fetcher: typeof fetch) {
   };
 }
 
-test("model invocation encodes path keys and sends the supplied JSON", async () => {
+it("model invocation encodes path keys and sends the supplied JSON", async ({
+  expect,
+}) => {
   const requests: RecordedRequest[] = [];
   const fetcher: typeof fetch = async (input, init) => {
     requests.push({ input, init });
@@ -45,17 +46,18 @@ test("model invocation encodes path keys and sends the supplied JSON", async () 
     io.overrides,
   );
 
-  assert.equal(code, 0);
-  assert.equal(
-    String(requests[0]?.input),
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
     "http://restate.test:8080/restate/call/File/%2Fetc%2Fsystemd%2Fsystem%2Fhttpbin.container/refresh",
   );
-  assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), input);
-  assert.deepEqual(JSON.parse(io.stdout.join("")), { converged: true });
-  assert.deepEqual(io.stderr, []);
+  expect(JSON.parse(String(requests[0]?.init?.body))).toEqual(input);
+  expect(JSON.parse(io.stdout.join(""))).toEqual({ converged: true });
+  expect(io.stderr).toEqual([]);
 });
 
-test("workflow runs are sent asynchronously unless --wait is requested", async () => {
+it("workflow runs are sent asynchronously unless --wait is requested", async ({
+  expect,
+}) => {
   const requests: RecordedRequest[] = [];
   const fetcher: typeof fetch = async (input, init) => {
     requests.push({ input, init });
@@ -70,18 +72,19 @@ test("workflow runs are sent asynchronously unless --wait is requested", async (
     io.overrides,
   );
 
-  assert.equal(code, 0);
-  assert.equal(
-    String(requests[0]?.input),
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
     "http://127.0.0.1:8080/restate/send/AppCaddy/caddy-2026-10-16/run",
   );
-  assert.deepEqual(JSON.parse(io.stdout.join("")), {
+  expect(JSON.parse(io.stdout.join(""))).toEqual({
     invocationId: "inv_123",
     status: "Accepted",
   });
 });
 
-test("runs safely quotes service filters and parses SQL rows", async () => {
+it("runs safely quotes service filters and parses SQL rows", async ({
+  expect,
+}) => {
   let request: RecordedRequest | undefined;
   const fetcher: typeof fetch = async (input, init) => {
     request = { input, init };
@@ -106,16 +109,16 @@ test("runs safely quotes service filters and parses SQL rows", async () => {
     io.overrides,
   );
 
-  assert.equal(code, 0);
-  assert.equal(String(request?.input), "http://127.0.0.1:9070/query");
+  expect(code).toBe(0);
+  expect(String(request?.input)).toBe("http://127.0.0.1:9070/query");
   const query = JSON.parse(String(request?.init?.body)) as { query: string };
-  assert.match(query.query, /target_service_name = 'File'' OR ''1''=''1'/);
-  assert.match(query.query, /status <> 'completed'/);
-  assert.match(io.stdout.join(""), /inv_123\trunning\tFile\/\/tmp\/a\/check/);
-  assert.deepEqual(io.stderr, []);
+  expect(query.query).toMatch(/target_service_name = 'File'' OR ''1''=''1'/);
+  expect(query.query).toMatch(/status <> 'completed'/);
+  expect(io.stdout.join("")).toMatch(/inv_123\trunning\tFile\/\/tmp\/a\/check/);
+  expect(io.stderr).toEqual([]);
 });
 
-test("status retrieves one invocation by its ID", async () => {
+it("status retrieves one invocation by its ID", async ({ expect }) => {
   let request: RecordedRequest | undefined;
   const fetcher: typeof fetch = async (input, init) => {
     request = { input, init };
@@ -141,14 +144,14 @@ test("status retrieves one invocation by its ID", async () => {
 
   const code = await runLabCli(["status", "inv_123"], io.overrides);
 
-  assert.equal(code, 0);
-  assert.equal(String(request?.input), "http://127.0.0.1:9070/query");
+  expect(code).toBe(0);
+  expect(String(request?.input)).toBe("http://127.0.0.1:9070/query");
   const query = JSON.parse(String(request?.init?.body)) as { query: string };
-  assert.match(query.query, /WHERE id = 'inv_123'/);
-  assert.match(io.stdout.join(""), /Status: suspended/);
-  assert.deepEqual(io.stderr, []);
+  expect(query.query).toMatch(/WHERE id = 'inv_123'/);
+  expect(io.stdout.join("")).toMatch(/Status: suspended/);
+  expect(io.stderr).toEqual([]);
 });
-test("invalid JSON input fails before contacting Restate", async () => {
+it("invalid JSON input fails before contacting Restate", async ({ expect }) => {
   let called = false;
   const fetcher: typeof fetch = async () => {
     called = true;
@@ -161,7 +164,7 @@ test("invalid JSON input fails before contacting Restate", async () => {
     io.overrides,
   );
 
-  assert.equal(code, 1);
-  assert.equal(called, false);
-  assert.match(io.stderr.join(""), /--input is not valid JSON/);
+  expect(code).toBe(1);
+  expect(called).toBe(false);
+  expect(io.stderr.join("")).toMatch(/--input is not valid JSON/);
 });

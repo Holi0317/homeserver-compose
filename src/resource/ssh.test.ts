@@ -1,5 +1,4 @@
-import assert from "node:assert/strict";
-import test from "node:test";
+import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { createSshProfileRegistry } from "../config/ssh.ts";
@@ -89,12 +88,12 @@ function handlerKind(handler: unknown): number {
   const marker = Object.getOwnPropertySymbols(handler as object).find(
     (symbol) => symbol.description === "Handler",
   );
-  assert.ok(marker, "the handler carries no concurrency marker");
+  if (!marker) throw new Error("the handler carries no concurrency marker");
   const kind = (handler as Record<symbol, { kind: number }>)[marker].kind;
   return kind;
 }
 
-test("exec runs the command against the resolved profile", async () => {
+it("exec runs the command against the resolved profile", async ({ expect }) => {
   const { transport, calls } = fakeTransport({ stdout: "sg-athena\n" });
   const { ssh } = createSshModel(transport, testRegistry());
   const routes = modelRoutes(ssh);
@@ -104,19 +103,21 @@ test("exec runs the command against the resolved profile", async () => {
     command: "hostname",
   });
 
-  assert.deepEqual(result, {
+  expect(result).toEqual({
     host: "athena.example",
     stdout: "sg-athena\n",
     stderr: "",
     exitCode: 0,
   });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].kind, "exec");
-  assert.equal(calls[0].command, "hostname");
-  assert.deepEqual(calls[0].profile, PROFILE);
+  expect(calls.length).toBe(1);
+  expect(calls[0].kind).toBe("exec");
+  expect(calls[0].command).toBe("hostname");
+  expect(calls[0].profile).toEqual(PROFILE);
 });
 
-test("exec passes the privilege and timeout options through", async () => {
+it("exec passes the privilege and timeout options through", async ({
+  expect,
+}) => {
   const { transport, calls } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
 
@@ -127,25 +128,23 @@ test("exec passes the privilege and timeout options through", async () => {
     timeoutSec: 120,
   });
 
-  assert.equal(calls[0].options.sudo, true);
-  assert.equal(calls[0].options.timeoutSec, 120);
+  expect(calls[0].options.sudo).toBe(true);
+  expect(calls[0].options.timeoutSec).toBe(120);
 });
 
-test("exec fails when the command exits non-zero", async () => {
+it("exec fails when the command exits non-zero", async ({ expect }) => {
   const { transport } = fakeTransport({ exitCode: 1, stderr: "boom" });
   const { ssh } = createSshModel(transport, testRegistry());
 
-  await assert.rejects(
-    () =>
-      modelRoutes(ssh).object.exec(fakeContext("athena"), {
-        spec: { profile: "athena" },
-        command: "false",
-      }),
-    /command failed \(exit 1\)/,
-  );
+  await expect(() =>
+    modelRoutes(ssh).object.exec(fakeContext("athena"), {
+      spec: { profile: "athena" },
+      command: "false",
+    }),
+  ).rejects.toThrow(/command failed \(exit 1\)/);
 });
 
-test("exec accepts an explicitly allowed exit code", async () => {
+it("exec accepts an explicitly allowed exit code", async ({ expect }) => {
   const { transport } = fakeTransport({ exitCode: 1, stdout: "not-found" });
   const { ssh } = createSshModel(transport, testRegistry());
 
@@ -155,11 +154,13 @@ test("exec accepts an explicitly allowed exit code", async () => {
     okExitCodes: "any",
   });
 
-  assert.equal(result.exitCode, 1);
-  assert.equal(result.stdout, "not-found");
+  expect(result.exitCode).toBe(1);
+  expect(result.stdout).toBe("not-found");
 });
 
-test("writeFile hands the content, the mode and the privilege to the transport", async () => {
+it("writeFile hands the content, the mode and the privilege to the transport", async ({
+  expect,
+}) => {
   const { transport, calls } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
 
@@ -171,14 +172,14 @@ test("writeFile hands the content, the mode and the privilege to the transport",
     sudo: true,
   });
 
-  assert.equal(calls[0].kind, "writeFile");
-  assert.equal(calls[0].path, "/etc/example.conf");
-  assert.equal(calls[0].content, "hello\n");
-  assert.equal(calls[0].options.mode, "0644");
-  assert.equal(calls[0].options.sudo, true);
+  expect(calls[0].kind).toBe("writeFile");
+  expect(calls[0].path).toBe("/etc/example.conf");
+  expect(calls[0].content).toBe("hello\n");
+  expect(calls[0].options.mode).toBe("0644");
+  expect(calls[0].options.sudo).toBe(true);
 });
 
-test("pipeExec pipes a local command into the remote one", async () => {
+it("pipeExec pipes a local command into the remote one", async ({ expect }) => {
   const { transport, calls } = fakeTransport({ stdout: "secret-id" });
   const { ssh } = createSshModel(transport, testRegistry());
 
@@ -188,35 +189,33 @@ test("pipeExec pipes a local command into the remote one", async () => {
     command: "podman secret create -",
   });
 
-  assert.equal(result.stdout, "secret-id");
-  assert.equal(calls[0].kind, "pipe");
-  assert.equal(calls[0].localPrefix, "op read reference");
-  assert.equal(calls[0].command, "podman secret create -");
+  expect(result.stdout).toBe("secret-id");
+  expect(calls[0].kind).toBe("pipe");
+  expect(calls[0].localPrefix).toBe("op read reference");
+  expect(calls[0].command).toBe("podman secret create -");
 });
 
-test("an unknown profile fails permanently", async () => {
+it("an unknown profile fails permanently", async ({ expect }) => {
   const { transport } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
 
-  await assert.rejects(
-    () =>
-      modelRoutes(ssh).object.exec(fakeContext("athena"), {
-        spec: { profile: "uranus" },
-        command: "hostname",
-      }),
-    TerminalError,
-  );
+  await expect(() =>
+    modelRoutes(ssh).object.exec(fakeContext("athena"), {
+      spec: { profile: "uranus" },
+      command: "hostname",
+    }),
+  ).rejects.toThrow(TerminalError);
 });
 
-test("the remote methods are registered as shared handlers", () => {
+it("the remote methods are registered as shared handlers", ({ expect }) => {
   const { transport } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
   const routes = modelRoutes(ssh);
 
-  assert.equal(handlerKind(routes.object.exec), 2);
-  assert.equal(handlerKind(routes.object.pipeExec), 2);
-  assert.equal(handlerKind(routes.object.writeFile), 2);
-  assert.equal(handlerKind(routes.object.refresh), 1);
-  assert.equal(handlerKind(routes.object.apply), 1);
-  assert.equal(handlerKind(routes.object.status), 2);
+  expect(handlerKind(routes.object.exec)).toBe(2);
+  expect(handlerKind(routes.object.pipeExec)).toBe(2);
+  expect(handlerKind(routes.object.writeFile)).toBe(2);
+  expect(handlerKind(routes.object.refresh)).toBe(1);
+  expect(handlerKind(routes.object.apply)).toBe(1);
+  expect(handlerKind(routes.object.status)).toBe(2);
 });

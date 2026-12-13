@@ -1,21 +1,12 @@
-import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { afterEach, beforeEach, describe, it } from "vitest";
 import {
   createSshProfileRegistry,
   loadSshConfig,
   loadSshProfileRegistry,
 } from "./ssh.ts";
-
-/** Write a configuration file in a temporary directory. */
-function configFile(content: string): string {
-  const directory = mkdtempSync(join(tmpdir(), "ssh-config-"));
-  const path = join(directory, "ssh.yaml");
-  writeFileSync(path, content, "utf8");
-  return path;
-}
 
 const validConfig = `
 defaultProfile: athena
@@ -27,16 +18,16 @@ profiles:
     hostKeyFingerprint: SHA256:${"A".repeat(43)}
 `;
 
-test("the shipped configuration names a default profile", () => {
+it("the shipped configuration names a default profile", ({ expect }) => {
   const config = loadSshConfig();
   const registry = loadSshProfileRegistry();
 
-  assert.equal(config.defaultProfile, "athena");
-  assert.equal(registry.defaultName(), "athena");
-  assert.ok(registry.names().includes("athena"));
+  expect(config.defaultProfile).toBe("athena");
+  expect(registry.defaultName()).toBe("athena");
+  expect(registry.names()).toContain("athena");
 });
 
-test("a profile resolves to its connection details", () => {
+it("a profile resolves to its connection details", ({ expect }) => {
   const registry = createSshProfileRegistry({
     defaultProfile: "athena",
     profiles: [
@@ -50,17 +41,17 @@ test("a profile resolves to its connection details", () => {
     ],
   });
 
-  assert.deepEqual(registry.resolve(), {
+  expect(registry.resolve()).toEqual({
     host: "athena.example",
     port: 2222,
     user: "root",
     hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
     connectTimeoutSec: 30,
   });
-  assert.deepEqual(registry.resolve("athena"), registry.resolve());
+  expect(registry.resolve("athena")).toEqual(registry.resolve());
 });
 
-test("a profile may shorten the connection window", () => {
+it("a profile may shorten the connection window", ({ expect }) => {
   const registry = createSshProfileRegistry({
     defaultProfile: "athena",
     profiles: [
@@ -75,10 +66,10 @@ test("a profile may shorten the connection window", () => {
     ],
   });
 
-  assert.equal(registry.resolve().connectTimeoutSec, 5);
+  expect(registry.resolve().connectTimeoutSec).toBe(5);
 });
 
-test("an unknown profile names the configured profiles", () => {
+it("an unknown profile names the configured profiles", ({ expect }) => {
   const registry = createSshProfileRegistry({
     defaultProfile: "athena",
     profiles: [
@@ -92,33 +83,30 @@ test("an unknown profile names the configured profiles", () => {
     ],
   });
 
-  assert.throws(
-    () => registry.resolve("uranus"),
+  expect(() => registry.resolve("uranus")).toThrow(
     /unknown SSH profile 'uranus'/,
   );
-  assert.throws(() => registry.resolve("uranus"), /athena/);
+  expect(() => registry.resolve("uranus")).toThrow(/athena/);
 });
 
-test("a configuration without the default profile is rejected", () => {
-  assert.throws(
-    () =>
-      createSshProfileRegistry({
-        defaultProfile: "missing",
-        profiles: [
-          {
-            name: "athena",
-            host: "athena.example",
-            port: 22,
-            user: "root",
-            hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
-          },
-        ],
-      }),
-    /default SSH profile 'missing' is not configured/,
-  );
+it("a configuration without the default profile is rejected", ({ expect }) => {
+  expect(() =>
+    createSshProfileRegistry({
+      defaultProfile: "missing",
+      profiles: [
+        {
+          name: "athena",
+          host: "athena.example",
+          port: 22,
+          user: "root",
+          hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+        },
+      ],
+    }),
+  ).toThrow(/default SSH profile 'missing' is not configured/);
 });
 
-test("a duplicated profile name is rejected", () => {
+it("a duplicated profile name is rejected", ({ expect }) => {
   const profile = {
     name: "athena",
     host: "athena.example",
@@ -127,18 +115,34 @@ test("a duplicated profile name is rejected", () => {
     hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
   };
 
-  assert.throws(
-    () =>
-      createSshProfileRegistry({
-        defaultProfile: "athena",
-        profiles: [profile, profile],
-      }),
-    /duplicate SSH profile: athena/,
-  );
+  expect(() =>
+    createSshProfileRegistry({
+      defaultProfile: "athena",
+      profiles: [profile, profile],
+    }),
+  ).toThrow(/duplicate SSH profile: athena/);
 });
 
-test("a malformed configuration file is rejected", () => {
-  const path = configFile(`
+describe("configuration files", () => {
+  let directory: string;
+
+  beforeEach(() => {
+    directory = mkdtempSync(join(tmpdir(), "ssh-config-"));
+  });
+
+  afterEach(() => {
+    rmSync(directory, { recursive: true, force: true });
+  });
+
+  /** Write a configuration file in the test's temporary directory. */
+  function configFile(content: string): string {
+    const path = join(directory, "ssh.yaml");
+    writeFileSync(path, content, "utf8");
+    return path;
+  }
+
+  it("a malformed configuration file is rejected", ({ expect }) => {
+    const path = configFile(`
 defaultProfile: athena
 profiles:
   - name: athena
@@ -147,13 +151,14 @@ profiles:
     hostKeyFingerprint: not-a-fingerprint
 `);
 
-  assert.throws(() => loadSshConfig(path), /invalid SSH configuration/);
-});
+    expect(() => loadSshConfig(path)).toThrow(/invalid SSH configuration/);
+  });
 
-test("a configuration file with an unknown field is rejected", () => {
-  const path = configFile(`${validConfig}
+  it("a configuration file with an unknown field is rejected", ({ expect }) => {
+    const path = configFile(`${validConfig}
 unexpected: true
 `);
 
-  assert.throws(() => loadSshConfig(path), /invalid SSH configuration/);
+    expect(() => loadSshConfig(path)).toThrow(/invalid SSH configuration/);
+  });
 });

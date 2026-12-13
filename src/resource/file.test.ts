@@ -1,6 +1,5 @@
-import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import test from "node:test";
+import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { modelRoutes } from "../lib/model.ts";
 import { file, type FileSpec } from "./file.ts";
@@ -54,7 +53,9 @@ function fakeContext(
 
 const routes = modelRoutes(file);
 
-test("file refresh records observation without mutating the remote file", async () => {
+it("file refresh records observation without mutating the remote file", async ({
+  expect,
+}) => {
   const content = "managed content\n";
   const digest = createHash("sha256").update(content).digest("hex");
   const { ctx, writes, remoteReads } = fakeContext({ digest });
@@ -64,35 +65,36 @@ test("file refresh records observation without mutating the remote file", async 
   const readsBeforeStatus = remoteReads();
   const snapshot = await routes.object.status(ctx);
 
-  assert.equal(result.converged, true);
-  assert.equal(writes.length, 0);
-  assert.equal(remoteReads(), readsBeforeStatus);
-  assert.ok(snapshot);
-  assert.equal(snapshot.observation?.converged, true);
-  assert.equal(snapshot.observation.specDigest, snapshot.desired.specDigest);
-  assert.equal(snapshot.lastApply, null);
-  assert.doesNotMatch(JSON.stringify(snapshot.desired.spec), /managed content/);
+  expect(result.converged).toBe(true);
+  expect(writes).toHaveLength(0);
+  expect(remoteReads()).toBe(readsBeforeStatus);
+  expect(snapshot?.observation?.converged).toBe(true);
+  expect(snapshot?.observation?.specDigest).toBe(snapshot?.desired.specDigest);
+  expect(snapshot?.lastApply).toBeNull();
+  expect(JSON.stringify(snapshot?.desired.spec)).not.toMatch(/managed content/);
 });
 
-test("file apply failure persists a redacted spec and sanitized error", async () => {
+it("file apply failure persists a redacted spec and sanitized error", async ({
+  expect,
+}) => {
   const content = "credential=do-not-persist";
   const { ctx } = fakeContext({ writeError: true });
   const spec: FileSpec = { ssh: "athena", content };
 
-  await assert.rejects(
-    () => routes.object.apply(ctx, { spec }),
+  await expect(() => routes.object.apply(ctx, { spec })).rejects.toThrow(
     /do-not-persist/,
   );
 
   const snapshot = await routes.object.status(ctx);
-  assert.ok(snapshot);
-  const safeSpec: unknown = snapshot.desired.spec;
-  assert.ok(safeSpec && typeof safeSpec === "object");
-  assert.equal("content" in safeSpec, false);
-  assert.ok("contentDigest" in safeSpec);
-  assert.match(String(safeSpec.contentDigest), /^[a-f0-9]{64}$/);
-  assert.equal(snapshot.observation, null);
-  assert.equal(snapshot.lastApply?.status, "failed");
-  assert.match(snapshot.lastApply.error ?? "", /\[redacted\]/);
-  assert.doesNotMatch(JSON.stringify(snapshot), /do-not-persist/);
+  const safeSpec: unknown = snapshot?.desired.spec;
+  expect(safeSpec).toBeTypeOf("object");
+  expect(safeSpec).not.toHaveProperty("content");
+  expect(safeSpec).toHaveProperty(
+    "contentDigest",
+    expect.stringMatching(/^[a-f0-9]{64}$/),
+  );
+  expect(snapshot?.observation).toBeNull();
+  expect(snapshot?.lastApply?.status).toBe("failed");
+  expect(snapshot?.lastApply?.error ?? "").toMatch(/\[redacted\]/);
+  expect(JSON.stringify(snapshot)).not.toMatch(/do-not-persist/);
 });
