@@ -1,6 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
 import { durableGate } from "../../lib/human-gate.ts";
-import { systemdUnit } from "../../resource/systemd/unit.ts";
+import { unit } from "../unit.ts";
 import { caddyConfig } from "../../resource/caddy/config.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
 import { file } from "../../resource/file.ts";
@@ -29,23 +29,6 @@ export interface RunSummary {
   appliedRemoteDigest: string;
   containerRestarted: boolean;
   imageRebuilt: boolean;
-}
-
-/** Converge one unit instance; process options live at call sites. */
-function unit(
-  ctx: restate.WorkflowContext,
-  resource: { key: string; spec: { preventDestroy?: boolean } },
-) {
-  return {
-    apply: (opts: {
-      action?: "start" | "restart" | "reload";
-      force?: boolean;
-    }) =>
-      ctx.objectClient(systemdUnit, resource.key).apply({
-        spec: resource.spec,
-        ...opts,
-      }),
-  };
 }
 
 /**

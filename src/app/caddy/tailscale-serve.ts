@@ -9,6 +9,8 @@ export const tailscaleServe: SystemdUnitResource = {
   spec: {
     ssh: "athena",
     sudo: true,
+    enabled: true,
+    state: "running",
     preventDestroy: true,
     content: `[Unit]
 Description=Advertise Grafana, Jellyfin, and httpbin through the shared Caddy listeners

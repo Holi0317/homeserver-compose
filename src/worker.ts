@@ -1,5 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
 import { appCaddy } from "./app/caddy/workflow.ts";
+import { appHttpbin } from "./app/httpbin/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
 import { systemdUnit } from "./resource/systemd/unit.ts";
@@ -12,6 +13,14 @@ import { ssh } from "./resource/ssh.ts";
  * (pure data) live under src/app/<app>.
  */
 void restate.serve({
-  services: [caddyConfig, systemdUnit, podmanSecret, file, ssh, appCaddy],
+  services: [
+    caddyConfig,
+    systemdUnit,
+    podmanSecret,
+    file,
+    ssh,
+    appCaddy,
+    appHttpbin,
+  ],
   port: 9080,
 });
