@@ -26,6 +26,9 @@ export const SshConfigSchema = z.strictObject({
 
 export type SshConfig = z.infer<typeof SshConfigSchema>;
 
+/** Configuration as written by a caller: the profile fields may be omitted. */
+export type SshConfigInput = z.input<typeof SshConfigSchema>;
+
 /** Lookup of the configured connection profiles. */
 export interface SshProfileRegistry {
   /** Name of the profile used when a model does not name one. */
@@ -41,12 +44,13 @@ export const DEFAULT_SSH_CONFIG_PATH = fileURLToPath(
   new URL("../../config/ssh.yaml", import.meta.url),
 );
 
-/** Build a registry from a validated configuration. */
+/** Build a registry from a configuration; the profiles are validated here. */
 export function createSshProfileRegistry(
-  config: SshConfig,
+  config: SshConfigInput,
 ): SshProfileRegistry {
+  const parsed = SshConfigSchema.parse(config);
   const profiles: Record<string, SshProfile> = {};
-  for (const entry of config.profiles) {
+  for (const entry of parsed.profiles) {
     if (profiles[entry.name] !== undefined) {
       throw new Error(`duplicate SSH profile: ${entry.name}`);
     }
@@ -55,18 +59,19 @@ export function createSshProfileRegistry(
       port: entry.port,
       user: entry.user,
       hostKeyFingerprint: entry.hostKeyFingerprint,
+      connectTimeoutSec: entry.connectTimeoutSec,
     };
   }
-  if (profiles[config.defaultProfile] === undefined) {
+  if (profiles[parsed.defaultProfile] === undefined) {
     throw new Error(
-      `default SSH profile '${config.defaultProfile}' is not configured`,
+      `default SSH profile '${parsed.defaultProfile}' is not configured`,
     );
   }
   return {
-    defaultName: () => config.defaultProfile,
+    defaultName: () => parsed.defaultProfile,
     names: () => Object.keys(profiles),
     resolve: (name) => {
-      const key = name ?? config.defaultProfile;
+      const key = name ?? parsed.defaultProfile;
       const profile = profiles[key];
       if (profile === undefined) {
         throw new Error(

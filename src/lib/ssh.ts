@@ -28,6 +28,14 @@ export const SshProfileSchema = z.strictObject({
   user: z.string().min(1),
   /** Pinned host key fingerprint, `SHA256:<base64 of the sha256 digest>`. */
   hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+  /**
+   * Limit of the connection establishment, in seconds.
+   *
+   * The limit covers connecting, the key exchange, and the authentication.
+   * A host behind Tailscale SSH authenticates interactively, so the window
+   * has to be long enough to complete that authentication.
+   */
+  connectTimeoutSec: z.number().int().positive().default(30),
 });
 
 export type SshProfile = z.infer<typeof SshProfileSchema>;
@@ -142,6 +150,28 @@ function hostFingerprint(key: Buffer): string {
   return `SHA256:${digest.replace(/=+$/, "")}`;
 }
 
+/**
+ * Describe a failed connection attempt.
+ *
+ * A connection that times out usually means the host authenticates
+ * interactively and nobody answered, so the message names that case.
+ */
+function connectionError(profile: SshProfile, error: Error): Error {
+  const target = `${profile.user}@${profile.host}:${profile.port}`;
+  const timedOut =
+    ("level" in error && error.level === "client-timeout") ||
+    error.message.includes("Timed out while waiting for handshake");
+  if (timedOut) {
+    return new Error(
+      `SSH connection to ${target} did not complete within ${profile.connectTimeoutSec}s; the host may require interactive authentication`,
+      { cause: error },
+    );
+  }
+  return new Error(`SSH connection to ${target} failed: ${error.message}`, {
+    cause: error,
+  });
+}
+
 function connectionFor(profile: SshProfile): Promise<PooledConnection> {
   const name = poolKey(profile);
   const cached = connections.get(name);
@@ -164,7 +194,7 @@ function connectionFor(profile: SshProfile): Promise<PooledConnection> {
     if (connections.get(name) === connection) connections.delete(name);
     if (!settled) {
       settled = true;
-      rejectReady(error);
+      rejectReady(connectionError(profile, error));
     }
   };
 
@@ -180,7 +210,8 @@ function connectionFor(profile: SshProfile): Promise<PooledConnection> {
     host: profile.host,
     port: profile.port,
     username: profile.user,
-    readyTimeout: 10_000,
+    // Covers connecting, the key exchange, and the authentication.
+    readyTimeout: profile.connectTimeoutSec * 1000,
     keepaliveInterval: 15_000,
     keepaliveCountMax: 3,
     algorithms: { serverHostKey: ["ssh-ed25519"] },

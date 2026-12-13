@@ -14,6 +14,7 @@ const PROFILE: SshProfile = {
   port: 22,
   user: "root",
   hostKeyFingerprint: FINGERPRINT,
+  connectTimeoutSec: 30,
 };
 
 /** One recorded transport call. */

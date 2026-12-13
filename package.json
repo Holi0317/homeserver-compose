@@ -7,7 +7,7 @@
     "node": ">=24"
   },
   "scripts": {
-    "test": "tsx --test src/lib/model.test.ts src/cli.test.ts src/config/ssh.test.ts src/resource/ssh.test.ts",
+    "test": "tsx --test src/lib/model.test.ts src/lib/ssh.test.ts src/cli.test.ts src/config/ssh.test.ts src/resource/ssh.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "lint": "eslint .",
     "lint:fix": "eslint . --fix",

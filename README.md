@@ -31,14 +31,17 @@ Stack and decisions (POC = `lab-vwd.1`):
   - restate ingress :8080, admin + web UI :9070.
 - **SSH transport**: the `Ssh` model (`src/resource/ssh.ts`) owns the
   transport. Connection profiles are deployment configuration in
-  `config/ssh.yaml` (host, port, user, pinned ED25519 host key); a resource
-  spec selects one with `ssh` (default: the configured `defaultProfile`).
-  `src/lib/ssh.ts` is the transport implementation behind the model: it
-  reuses the selected SSH connection, pins the host key, and stages file
-  content over SFTP before a remote `mv`/`chmod`. Remote commands use pinned
-  `/bin/sh -c` by default; `ShellSpec` can set the shell binary, environment,
-  working directory, and octal umask. With `sudo`, `sudo -n` wraps the
-  selected shell invocation, not the raw command.
+  `config/ssh.yaml` (host, port, user, pinned ED25519 host key, connection
+  window); a resource spec selects one with `ssh` (default: the configured
+  `defaultProfile`). `src/lib/ssh.ts` is the transport implementation behind
+  the model: it reuses the selected SSH connection, pins the host key, and
+  stages file content over SFTP before a remote `mv`/`chmod`. The connection
+  establishment is limited by `connectTimeoutSec` (default 30s), independently
+  of the timeout of a remote command, because Tailscale SSH authenticates
+  interactively. Remote commands use pinned `/bin/sh -c` by default;
+  `ShellSpec` can set the shell binary, environment, working directory, and
+  octal umask. With `sudo`, `sudo -n` wraps the selected shell invocation,
+  not the raw command.
 - **State**: the restate journal and all durable state live under `.restate/`
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.

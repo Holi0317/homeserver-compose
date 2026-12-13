@@ -125,6 +125,14 @@ Rules:
    stays visible in the invocation graph.
 6. A profile that is not configured fails permanently with a message that
    names the configured profiles.
+7. The connection establishment has its own limit, `connectTimeoutSec` in the
+   profile (default 30s). It covers connecting, the key exchange, and the
+   authentication, and it is independent of the timeout of a remote command.
+   Tailscale SSH authenticates interactively, so the window has to be long
+   enough to complete that authentication. When the limit is reached, the
+   connection fails with a message that names the target and says that the
+   host may require interactive authentication: the failure needs attention,
+   and the retry of the invocation opens a fresh window for it.
 
 ### Keep the adapter API smaller than Swamp's context
 

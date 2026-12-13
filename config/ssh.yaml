@@ -13,3 +13,6 @@ profiles:
     port: 22
     user: hollis.wu
     hostKeyFingerprint: SHA256:ycIwSMdjfAyd5LMzT04RdcXiyz07aWHso7KUDN2jI8g
+    # Tailscale SSH authenticates interactively: the window covers the
+    # connection, the key exchange, and the authentication.
+    connectTimeoutSec: 30

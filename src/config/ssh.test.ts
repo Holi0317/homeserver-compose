@@ -55,8 +55,27 @@ test("a profile resolves to its connection details", () => {
     port: 2222,
     user: "root",
     hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+    connectTimeoutSec: 30,
   });
   assert.deepEqual(registry.resolve("athena"), registry.resolve());
+});
+
+test("a profile may shorten the connection window", () => {
+  const registry = createSshProfileRegistry({
+    defaultProfile: "athena",
+    profiles: [
+      {
+        name: "athena",
+        host: "athena.example",
+        port: 22,
+        user: "root",
+        hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+        connectTimeoutSec: 5,
+      },
+    ],
+  });
+
+  assert.equal(registry.resolve().connectTimeoutSec, 5);
 });
 
 test("an unknown profile names the configured profiles", () => {
