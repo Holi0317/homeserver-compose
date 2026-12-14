@@ -1,6 +1,7 @@
 import * as restate from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../lib/model.ts";
+import { resolveSecretTemplate } from "../lib/secrets.ts";
 import {
   assertOk,
   nodeSshTransport,
@@ -84,12 +85,23 @@ export type SshPipeArgs = z.input<typeof SshPipeArgsSchema>;
 export const SshWriteFileArgsSchema = z.strictObject({
   /** Path of the file on the target host. */
   path: z.string().min(1),
-  /** File content, written as UTF-8. */
+  /** File content, written as UTF-8; may contain {{secret:name}} placeholders. */
   content: z.string(),
+  /** 1Password references keyed by secret placeholder name. */
+  secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
   /** Octal file mode applied after the content is in place, e.g. `0644`. */
   mode: z
     .string()
     .regex(/^[0-7]{3,4}$/)
+    .optional(),
+  /** Numeric remote user/group IDs. */
+  owner: z
+    .string()
+    .regex(/^[0-9]+$/)
+    .optional(),
+  group: z
+    .string()
+    .regex(/^[0-9]+$/)
     .optional(),
   /** Move the file into place through `sudo -n`. */
   sudo: z.boolean().optional(),
@@ -241,13 +253,19 @@ export function createSshModel(
         args: SshWriteFileArgsSchema,
         handler: async ({ ctx, spec, args }): Promise<void> => {
           const profile = await resolveProfile(ctx, spec.profile);
-          await ctx.run("write-file", () =>
-            transport.writeFile(profile, args.path, args.content, {
+          await ctx.run("write-file", async () => {
+            const content = await resolveSecretTemplate(
+              args.content,
+              args.secretReferences ?? {},
+            );
+            await transport.writeFile(profile, args.path, content, {
               mode: args.mode,
+              owner: args.owner,
+              group: args.group,
               sudo: args.sudo,
               timeoutSec: args.timeoutSec,
-            }),
-          );
+            });
+          });
         },
       },
     },

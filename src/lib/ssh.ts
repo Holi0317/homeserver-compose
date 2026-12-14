@@ -555,20 +555,34 @@ export async function writeFile(
   content: string,
   {
     mode,
+    owner,
+    group,
     sudo = false,
     timeoutSec = 120,
-  }: { mode?: string; sudo?: boolean; timeoutSec?: number } = {},
+  }: {
+    mode?: string;
+    owner?: string;
+    group?: string;
+    sudo?: boolean;
+    timeoutSec?: number;
+  } = {},
 ): Promise<void> {
   const staging = `/tmp/lab-upload-${crypto.randomUUID().slice(0, 8)}`;
   const data = Buffer.from(content, "utf8");
   await withConnection(profile, (connection) =>
     writeSftpOnce(connection, staging, data, timeoutSec),
   );
-  const move = `mv -f ${shlexQuote(staging)} ${shlexQuote(remotePath)}`;
-  const command =
-    mode === undefined
-      ? move
-      : `${move} && chmod ${mode} ${shlexQuote(remotePath)}`;
+  const commands = [`mv -f ${shlexQuote(staging)} ${shlexQuote(remotePath)}`];
+  if (mode !== undefined) {
+    commands.push(`chmod ${mode} ${shlexQuote(remotePath)}`);
+  }
+  if (owner !== undefined) {
+    commands.push(`chown ${shlexQuote(owner)} ${shlexQuote(remotePath)}`);
+  }
+  if (group !== undefined) {
+    commands.push(`chgrp ${shlexQuote(group)} ${shlexQuote(remotePath)}`);
+  }
+  const command = commands.join(" && ");
   const result = await exec(profile, command, { sudo, timeoutSec });
   assertOk(command, result);
 }
@@ -585,7 +599,7 @@ export async function probeHost(profile: SshProfile): Promise<void> {
  * Transport operations the `Ssh` model needs.
  *
  * The model depends on this interface, not on the ssh2 client, so the model
- * can be exercised without a network.
+ * can be exercised without a network and without the deployment configuration.
  */
 export interface SshTransport {
   /** Run one command on the target host. */
@@ -606,7 +620,13 @@ export interface SshTransport {
     profile: SshProfile,
     remotePath: string,
     content: string,
-    options: { mode?: string; sudo?: boolean; timeoutSec?: number },
+    options: {
+      mode?: string;
+      owner?: string;
+      group?: string;
+      sudo?: boolean;
+      timeoutSec?: number;
+    },
   ): Promise<void>;
   /** Verify that the target host is reachable and its host key is pinned. */
   probe(profile: SshProfile): Promise<void>;

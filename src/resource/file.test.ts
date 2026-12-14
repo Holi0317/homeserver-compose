@@ -6,11 +6,15 @@ import { file, type FileSpec } from "./file.ts";
 
 interface WriteCall {
   content: string;
+  mode?: string;
+  owner?: string;
+  group?: string;
 }
 
 function fakeContext(
   options: {
     digest?: string | null;
+    metadata?: { mode: string; owner: string; group: string };
     writeError?: boolean;
   } = {},
 ) {
@@ -25,8 +29,17 @@ function fakeContext(
     clear: (stateKey: string) => state.delete(stateKey),
     objectClient() {
       return {
-        exec: async () => {
+        exec: async (input: { command: string }) => {
           remoteReads += 1;
+          if (input.command.startsWith("stat ")) {
+            return {
+              stdout: options.metadata
+                ? `${options.metadata.mode} ${options.metadata.owner} ${options.metadata.group}\n`
+                : "",
+              stderr: "",
+              exitCode: options.metadata ? 0 : 1,
+            };
+          }
           return {
             stdout: options.digest
               ? `${options.digest}  /etc/example.conf\n`
@@ -97,4 +110,35 @@ it("file apply failure persists a redacted spec and sanitized error", async ({
   expect(snapshot?.lastApply?.status).toBe("failed");
   expect(snapshot?.lastApply?.error ?? "").toMatch(/\[redacted\]/);
   expect(JSON.stringify(snapshot)).not.toMatch(/do-not-persist/);
+});
+
+it("file apply corrects metadata drift even when content matches", async ({
+  expect,
+}) => {
+  const content = "managed content\n";
+  const digest = createHash("sha256").update(content).digest("hex");
+  const { ctx, writes } = fakeContext({
+    digest,
+    metadata: { mode: "600", owner: "0", group: "0" },
+  });
+  const spec: FileSpec = {
+    ssh: "athena",
+    sudo: true,
+    content,
+    mode: "0644",
+    owner: "65534",
+    group: "65534",
+  };
+
+  const before = await routes.object.refresh(ctx, { spec });
+  const applied = await routes.object.apply(ctx, { spec });
+
+  expect(before.converged).toBe(false);
+  expect(applied.changed).toBe(true);
+  expect(writes).toHaveLength(1);
+  expect(writes[0]).toMatchObject({
+    mode: "0644",
+    owner: "65534",
+    group: "65534",
+  });
 });

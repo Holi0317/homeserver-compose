@@ -72,6 +72,11 @@ Stack and decisions (POC = `lab-vwd.1`):
   `src/lib/human-gate.ts` pairs durable promise wait/resolve calls.
 - **Secrets**: `op read` values are streamed into their consuming activity.
   Never return secret values from `ctx.run`; journal only non-secret results.
+  File and unit specs can use `{{secret:name}}` placeholders plus a
+  `secretReferences` map of 1Password references. The SSH write activity
+  resolves the template without journaling the rendered content. File specs
+  may also declare octal `mode` and numeric `owner`/`group` IDs; refresh checks
+  that metadata alongside the rendered content digest.
 
 ```sh
 mise install                      # tool toolchain

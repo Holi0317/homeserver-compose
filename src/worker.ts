@@ -1,16 +1,23 @@
 import * as restate from "@restatedev/restate-sdk";
 import { appCaddy } from "./app/caddy/workflow.ts";
+import { appGrafana } from "./app/grafana/workflow.ts";
 import { appHttpbin } from "./app/httpbin/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
-import { podmanSecret } from "./resource/podman/secret.ts";
-import { systemdUnit } from "./resource/systemd/unit.ts";
 import { file } from "./resource/file.ts";
+import { podmanSecret } from "./resource/podman/secret.ts";
+import { postgresDatabase } from "./resource/postgres/database.ts";
+import { postgresRole } from "./resource/postgres/role.ts";
 import { ssh } from "./resource/ssh.ts";
+import { systemdUnit } from "./resource/systemd/unit.ts";
+import { zitadelGrant } from "./resource/zitadel/grant.ts";
+import { zitadelOidcApp } from "./resource/zitadel/oidc-app.ts";
+import { zitadelProject } from "./resource/zitadel/project.ts";
+import { zitadelRole } from "./resource/zitadel/role.ts";
 
 /**
- * Restate worker endpoint for the lab-vwd.1 spike. One kind object per
- * resource type lives under src/resource/<domain>; per-app instance specs
- * (pure data) live under src/app/<app>.
+ * Restate worker endpoint for migrated apps. One kind object per resource
+ * type lives under src/resource/<domain>; per-app instance specs (pure data)
+ * live under src/app/<app>.
  */
 void restate.serve({
   services: [
@@ -19,8 +26,15 @@ void restate.serve({
     podmanSecret,
     file,
     ssh,
+    postgresRole,
+    postgresDatabase,
+    zitadelProject,
+    zitadelRole,
+    zitadelOidcApp,
+    zitadelGrant,
     appCaddy,
     appHttpbin,
+    appGrafana,
   ],
   port: 9080,
 });

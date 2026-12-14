@@ -24,7 +24,12 @@ interface RecordedCall {
   localPrefix?: string;
   path?: string;
   content?: string;
-  options: SshRunOptions & { mode?: string; timeoutSec?: number };
+  options: SshRunOptions & {
+    mode?: string;
+    owner?: string;
+    group?: string;
+    timeoutSec?: number;
+  };
 }
 
 /** A transport that records its calls and answers with fixed results. */
@@ -169,6 +174,8 @@ it("writeFile hands the content, the mode and the privilege to the transport", a
     path: "/etc/example.conf",
     content: "hello\n",
     mode: "0644",
+    owner: "65534",
+    group: "65534",
     sudo: true,
   });
 
@@ -176,6 +183,8 @@ it("writeFile hands the content, the mode and the privilege to the transport", a
   expect(calls[0].path).toBe("/etc/example.conf");
   expect(calls[0].content).toBe("hello\n");
   expect(calls[0].options.mode).toBe("0644");
+  expect(calls[0].options.owner).toBe("65534");
+  expect(calls[0].options.group).toBe("65534");
   expect(calls[0].options.sudo).toBe(true);
 });
 

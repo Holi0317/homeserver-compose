@@ -32,8 +32,10 @@ const QUADLET_EXTENSIONS: Record<string, true> = {
 };
 
 export const SystemdUnitSpecSchema = z.strictObject({
-  /** Full unit file content; undefined = content managed elsewhere, act only. */
+  /** Full unit content, optionally containing {{secret:name}} placeholders. */
   content: z.string().optional(),
+  /** 1Password references keyed by secret placeholder name. */
+  secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
   /** systemctl target; default derives from the key per generator mapping. */
@@ -196,14 +198,31 @@ export const systemdUnit = defineModel({
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<UnitRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const existing = await target.exec({
-        command: `cat ${shlexQuote(unitFilePath(key))}`,
-        sudo: spec.sudo ?? false,
-        okExitCodes: "any",
-        timeoutSec: 60,
-      });
-      const present = existing.exitCode === 0;
-      const contentMatch = present && existing.stdout === spec.content;
+      let present: boolean;
+      let contentMatch: boolean;
+      if (spec.content !== undefined && spec.secretReferences !== undefined) {
+        const observed = await ctx
+          .objectClient(file, unitFilePath(key))
+          .refresh({
+            spec: {
+              ssh: spec.ssh,
+              content: spec.content,
+              secretReferences: spec.secretReferences,
+              sudo: spec.sudo,
+            },
+          });
+        present = observed.observed.digest !== null;
+        contentMatch = observed.converged;
+      } else {
+        const existing = await target.exec({
+          command: `cat ${shlexQuote(unitFilePath(key))}`,
+          sudo: spec.sudo ?? false,
+          okExitCodes: "any",
+          timeoutSec: 60,
+        });
+        present = existing.exitCode === 0;
+        contentMatch = present && existing.stdout === spec.content;
+      }
 
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
       const show = await target.exec({
@@ -291,6 +310,7 @@ export const systemdUnit = defineModel({
           spec: {
             ssh: spec.ssh,
             content: spec.content,
+            secretReferences: spec.secretReferences,
             sudo: spec.sudo,
           },
         });
