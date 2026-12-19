@@ -1,6 +1,7 @@
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
+import type * as z from "zod";
 import { createSshProfileRegistry } from "../config/ssh.ts";
 import { modelRoutes } from "../lib/model.ts";
 import type {
@@ -10,7 +11,7 @@ import type {
   SshRunOptions,
   SshTransport,
 } from "../lib/ssh.ts";
-import { createSshModel } from "./ssh.ts";
+import { createSshModel, type SshExecArgsSchema } from "./ssh.ts";
 
 const FINGERPRINT = `SHA256:${"A".repeat(43)}`;
 
@@ -127,35 +128,35 @@ it("exec runs the command against the resolved profile", async ({ expect }) => {
   expect(calls[0].profile).toEqual(PROFILE);
 });
 
-it("exec passes the privilege and timeout options through", async ({
-  expect,
-}) => {
+it("exec passes the timeout option through", async ({ expect }) => {
   const { transport, calls } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
 
   await modelRoutes(ssh).object.exec(fakeContext("athena"), {
     spec: { profile: "athena" },
     command: ["systemctl", "daemon-reload"],
-    sudo: true,
     timeoutSec: 120,
   });
 
-  expect(calls[0].options.sudo).toBe(true);
   expect(calls[0].options.timeoutSec).toBe(120);
 });
 
-it("exec leaves the privilege unset so the profile decides", async ({
+it("exec refuses a sudo argument: the profile decides the privilege", async ({
   expect,
 }) => {
   const { transport, calls } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
 
-  await modelRoutes(ssh).object.exec(fakeContext("athena"), {
-    spec: { profile: "athena" },
-    command: ["hostname"],
-  });
-
-  expect(calls[0].options.sudo).toBeUndefined();
+  await expect(() =>
+    modelRoutes(ssh).object.exec(fakeContext("athena"), {
+      spec: { profile: "athena" },
+      command: ["hostname"],
+      sudo: true,
+    } as unknown as { spec: { profile: string } } & z.input<
+      typeof SshExecArgsSchema
+    >),
+  ).rejects.toThrow(/invalid model input/);
+  expect(calls.length).toBe(0);
 });
 
 it("exec fails when the command exits non-zero", async ({ expect }) => {
@@ -184,7 +185,7 @@ it("exec accepts an explicitly allowed exit code", async ({ expect }) => {
   expect(result.stdout).toBe("not-found");
 });
 
-it("writeFile hands the content, the mode and the privilege to the transport", async ({
+it("writeFile hands the content and the mode to the transport", async ({
   expect,
 }) => {
   const { transport, calls } = fakeTransport();
@@ -197,7 +198,6 @@ it("writeFile hands the content, the mode and the privilege to the transport", a
     mode: "0644",
     owner: "65534",
     group: "65534",
-    sudo: true,
   });
 
   expect(calls[0].kind).toBe("writeFile");
@@ -206,7 +206,6 @@ it("writeFile hands the content, the mode and the privilege to the transport", a
   expect(calls[0].options.mode).toBe("0644");
   expect(calls[0].options.owner).toBe("65534");
   expect(calls[0].options.group).toBe("65534");
-  expect(calls[0].options.sudo).toBe(true);
 });
 
 it("pipeExec pipes a local command into the remote one", async ({ expect }) => {

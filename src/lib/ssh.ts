@@ -40,8 +40,9 @@ export const SshProfileSchema = z.strictObject({
   /**
    * Whether remote commands on this target run through `sudo -n`.
    *
-   * The profile holds the privilege of the connection. A command may ask for
-   * less of it, never for more.
+   * The profile holds the privilege of the connection, and it is the only
+   * source of it: a command runs with the privilege of the connection, and
+   * no command asks for more or for less.
    */
   sudo: z.boolean().default(false),
 });
@@ -50,14 +51,6 @@ export type SshProfile = z.infer<typeof SshProfileSchema>;
 
 /** Options of one remote command. */
 export interface SshRunOptions {
-  /**
-   * Override the privilege of the profile.
-   *
-   * `undefined` inherits the privilege of the profile, `false` opts out of
-   * it. The profile is the ceiling: no command gains privilege the profile
-   * does not grant.
-   */
-  sudo?: boolean;
   /** Wall-clock limit of the command, in seconds. */
   timeoutSec?: number;
   /** Shell the command runs in. */
@@ -477,29 +470,22 @@ function shellInvocation(
 }
 
 /**
- * Resolve the privilege of one command.
+ * Wrap the invocation in the privilege of the profile.
  *
- * The profile holds the privilege of the connection; a command may ask for
- * less of it but never for more. `undefined` inherits the profile, `false`
- * opts out of it.
+ * The profile is the only source of privilege: the command runs as the user
+ * of the connection, or through `sudo -n` when the profile is privileged.
  */
-export function resolvePrivilege(
-  profile: SshProfile,
-  override: boolean | undefined,
-): boolean {
-  return profile.sudo && override !== false;
+function privilegedInvocation(profile: SshProfile, invocation: string): string {
+  return profile.sudo ? `sudo -n ${invocation}` : invocation;
 }
 
 /** Run one command on the target through an explicit shell; sudo wraps the shell process. */
 export async function exec(
   profile: SshProfile,
   command: RemoteCommand,
-  { sudo, timeoutSec = 300, shell }: SshRunOptions = {},
+  { timeoutSec = 300, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
-  const invocation = shellInvocation(command, shell);
-  const target = resolvePrivilege(profile, sudo)
-    ? `sudo -n ${invocation}`
-    : invocation;
+  const target = privilegedInvocation(profile, shellInvocation(command, shell));
   return withConnection(profile, (connection) =>
     executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
   );
@@ -541,12 +527,12 @@ export async function pipeIntoSsh(
   profile: SshProfile,
   localPrefix: LocalProducer,
   remoteCommand: RemoteCommand,
-  { sudo, timeoutSec = 120, shell }: SshRunOptions = {},
+  { timeoutSec = 120, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
-  const invocation = shellInvocation(remoteCommand, shell);
-  const target = resolvePrivilege(profile, sudo)
-    ? `sudo -n ${invocation}`
-    : invocation;
+  const target = privilegedInvocation(
+    profile,
+    shellInvocation(remoteCommand, shell),
+  );
   return withConnection(profile, (connection) =>
     executeOnConnection(
       connection,
@@ -628,13 +614,11 @@ export async function writeFile(
     mode,
     owner,
     group,
-    sudo,
     timeoutSec = 120,
   }: {
     mode?: string;
     owner?: string;
     group?: string;
-    sudo?: boolean;
     timeoutSec?: number;
   } = {},
 ): Promise<void> {
@@ -650,7 +634,7 @@ export async function writeFile(
     ...(group === undefined ? [] : [["chgrp", "--", group, remotePath]]),
   ];
   for (const command of commands) {
-    const result = await exec(profile, command, { sudo, timeoutSec });
+    const result = await exec(profile, command, { timeoutSec });
     assertOk(command[0], result);
   }
 }
@@ -692,8 +676,6 @@ export interface SshTransport {
       mode?: string;
       owner?: string;
       group?: string;
-      /** Privilege override; undefined inherits the profile's privilege. */
-      sudo?: boolean;
       timeoutSec?: number;
     },
   ): Promise<void>;

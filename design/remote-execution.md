@@ -178,14 +178,15 @@ Rules:
    host may require interactive authentication: the failure needs attention,
    and the retry of the invocation opens a fresh window for it.
 8. Privilege belongs to the profile. The profile's `sudo` flag decides whether
-   remote commands run through `sudo -n`. A command may ask for less privilege
-   than the profile grants; it may never ask for more. The profile is the
-   ceiling, so no caller can escalate past the connection it was given.
+   remote commands run through `sudo -n`, and it is the only source of
+   privilege: a command runs with the privilege of its connection, and no
+   command asks for more or for less.
 9. A resource spec carries no privilege of its own. The caddy config, file,
    podman secret, postgres, and systemd resources dropped their `sudo` field,
    so the profile decides their privilege and a new resource cannot inherit a
-   broken default. The `Ssh` model keeps `sudo` on its command arguments as an
-   override, for the rare case that asks for less than the profile grants.
+   broken default. The `Ssh` model dropped it as well: its command arguments
+   carry no `sudo`, so the privilege of a command is the privilege of the
+   connection it runs on.
 10. A file carries its ownership explicitly. The file resource requires the
     numeric owner and group of the file it writes, so a file never ends up
     owned by the SSH user by accident: the build context that the container

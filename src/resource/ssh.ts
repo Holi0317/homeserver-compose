@@ -67,13 +67,6 @@ export const SshExecArgsSchema = z.strictObject({
       .refine((argv) => argv[0].length > 0),
     z.strictObject({ script: z.string() }),
   ]),
-  /**
-   * Privilege override for this command.
-   *
-   * `undefined` inherits the privilege of the profile, `false` asks for less.
-   * A command never gains privilege the profile does not grant.
-   */
-  sudo: z.boolean().optional(),
   /** Wall-clock limit of the command, in seconds. */
   timeoutSec: z.number().int().positive().optional(),
   /** Shell the command runs in. */
@@ -123,13 +116,6 @@ export const SshWriteFileArgsSchema = z.strictObject({
     .string()
     .regex(/^[0-9]+$/)
     .optional(),
-  /**
-   * Privilege override for this write.
-   *
-   * `undefined` inherits the privilege of the profile, `false` asks for less.
-   * A write never gains privilege the profile does not grant.
-   */
-  sudo: z.boolean().optional(),
   /** Wall-clock limit of the write, in seconds. */
   timeoutSec: z.number().int().positive().optional(),
 });
@@ -196,11 +182,9 @@ export function createSshModel(
   };
 
   const runOptions = (args: {
-    sudo?: boolean;
     timeoutSec?: number;
     shell?: ShellSpec;
   }): SshRunOptions => ({
-    sudo: args.sudo,
     timeoutSec: args.timeoutSec,
     shell: args.shell,
   });
@@ -295,7 +279,6 @@ export function createSshModel(
               mode: args.mode,
               owner: args.owner,
               group: args.group,
-              sudo: args.sudo,
               timeoutSec: args.timeoutSec,
             });
           });

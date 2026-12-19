@@ -11,7 +11,6 @@ import {
 
 interface ExecCall {
   command: string[];
-  sudo?: boolean;
 }
 
 interface FileCall {
@@ -50,7 +49,7 @@ function fakeContext(
       }
       return {
         exec: async (input: ExecCall) => {
-          commands.push({ command: input.command, sudo: input.sudo });
+          commands.push({ command: input.command });
           const result = options.exec?.(input.command) ?? {};
           return {
             host: "athena.example",
