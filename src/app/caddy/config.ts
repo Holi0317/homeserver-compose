@@ -9,7 +9,6 @@ export const ingressConfig: CaddyConfigResource = {
   key: "ingress",
   spec: {
     ssh: "athena",
-    sudo: true,
     inventory: {
       sites: [
         {

@@ -9,7 +9,6 @@ export const network: SystemdUnitResource = {
   spec: {
     ssh: "athena",
     serviceUnit: "ingress-network.service",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

@@ -59,9 +59,20 @@ export const SshExitCodesSchema = z.union([
 
 /** Arguments of `exec`. */
 export const SshExecArgsSchema = z.strictObject({
-  /** Command to run on the target host. */
-  command: z.string(),
-  /** Run the command through `sudo -n`. */
+  /** Command argv, or an explicit trusted shell script. */
+  command: z.union([
+    z
+      .array(z.string())
+      .min(1)
+      .refine((argv) => argv[0].length > 0),
+    z.strictObject({ script: z.string() }),
+  ]),
+  /**
+   * Privilege override for this command.
+   *
+   * `undefined` inherits the privilege of the profile, `false` asks for less.
+   * A command never gains privilege the profile does not grant.
+   */
   sudo: z.boolean().optional(),
   /** Wall-clock limit of the command, in seconds. */
   timeoutSec: z.number().int().positive().optional(),
@@ -75,8 +86,17 @@ export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
 export const SshPipeArgsSchema = SshExecArgsSchema.extend({
-  /** Local command whose stdout is piped into the remote command. */
-  localPrefix: z.string().min(1),
+  /** Local argv producer or literal stdin. */
+  localPrefix: z.union([
+    z.strictObject({
+      argv: z
+        .array(z.string())
+        .min(1)
+        .refine((argv) => argv[0].length > 0),
+      stripNewlines: z.boolean().optional(),
+    }),
+    z.strictObject({ text: z.string() }),
+  ]),
 });
 
 export type SshPipeArgs = z.input<typeof SshPipeArgsSchema>;
@@ -103,7 +123,12 @@ export const SshWriteFileArgsSchema = z.strictObject({
     .string()
     .regex(/^[0-9]+$/)
     .optional(),
-  /** Move the file into place through `sudo -n`. */
+  /**
+   * Privilege override for this write.
+   *
+   * `undefined` inherits the privilege of the profile, `false` asks for less.
+   * A write never gains privilege the profile does not grant.
+   */
   sudo: z.boolean().optional(),
   /** Wall-clock limit of the write, in seconds. */
   timeoutSec: z.number().int().positive().optional(),
@@ -225,7 +250,11 @@ export function createSshModel(
           const result = await ctx.run("exec", () =>
             transport.exec(profile, args.command, runOptions(args)),
           );
-          assertOk(args.command, result, args.okExitCodes);
+          assertOk(
+            Array.isArray(args.command) ? args.command[0] : "script",
+            result,
+            args.okExitCodes,
+          );
           return { host: profile.host, ...result };
         },
       },
@@ -243,7 +272,11 @@ export function createSshModel(
               runOptions(args),
             ),
           );
-          assertOk(args.command, result, args.okExitCodes);
+          assertOk(
+            Array.isArray(args.command) ? args.command[0] : "script",
+            result,
+            args.okExitCodes,
+          );
           return { host: profile.host, ...result };
         },
       },

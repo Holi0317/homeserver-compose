@@ -321,7 +321,6 @@ const GlobalArgumentsSchema = z.strictObject({
 export const RemoteSchema = z.strictObject({
   fleet: z.string().min(1),
   host: z.string().min(1),
-  sudo: z.boolean().default(true),
 });
 
 export const ConfigGlobalArgumentsSchema = GlobalArgumentsSchema.extend({

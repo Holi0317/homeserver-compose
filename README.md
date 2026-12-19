@@ -40,8 +40,10 @@ Stack and decisions (POC = `lab-vwd.1`):
   of the timeout of a remote command, because Tailscale SSH authenticates
   interactively. Remote commands use pinned `/bin/sh -c` by default;
   `ShellSpec` can set the shell binary, environment, working directory, and
-  octal umask. With `sudo`, `sudo -n` wraps the selected shell invocation,
-  not the raw command.
+  octal umask. The privilege of the connection belongs to the profile: a
+  profile with `sudo: true` runs its remote commands through `sudo -n`, which
+  wraps the selected shell invocation, not the raw command. A command may ask
+  for less privilege than the profile grants; it may never ask for more.
 - **State**: the restate journal and all durable state live under `.restate/`
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.

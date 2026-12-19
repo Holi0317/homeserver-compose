@@ -1,18 +1,16 @@
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { modelRoutes } from "../../lib/model.ts";
-import { shlexQuote } from "../../lib/ssh.ts";
-import { file } from "../file.ts";
+import { file, FileSpecSchema } from "../file.ts";
 import {
   serviceUnitFor,
   systemdUnit,
-  SystemdUnitSpecSchema,
   unitFilePath,
   type SystemdUnitSpec,
 } from "./unit.ts";
 
 interface ExecCall {
-  command: string;
+  command: string[];
   sudo?: boolean;
 }
 
@@ -25,7 +23,7 @@ function fakeContext(
   options: {
     fileChanged?: boolean;
     fileError?: boolean;
-    exec?: (command: string) => { stdout?: string; exitCode?: number };
+    exec?: (command: string[]) => { stdout?: string; exitCode?: number };
   } = {},
 ) {
   const commands: ExecCall[] = [];
@@ -43,7 +41,7 @@ function fakeContext(
           apply: async (input: { spec: unknown }) => {
             files.push({ key, spec: input.spec });
             if (options.fileError) {
-              const content = SystemdUnitSpecSchema.parse(input.spec).content;
+              const content = FileSpecSchema.parse(input.spec).content;
               throw new Error(`upload failed for ${content}`);
             }
             return { changed: options.fileChanged ?? false, digest: "digest" };
@@ -86,7 +84,6 @@ it("quadlet apply converges enablement and running state without content drift",
   const { ctx, commands, files } = fakeContext({ fileChanged: false });
   const spec: SystemdUnitSpec = {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     content: "[Install]\nWantedBy=multi-user.target\n",
@@ -100,17 +97,44 @@ it("quadlet apply converges enablement and running state without content drift",
   expect(files).toEqual([
     {
       key: "/etc/containers/systemd/httpbin.container",
-      spec: { ssh: "athena", content: spec.content, sudo: true },
+      spec: {
+        ssh: "athena",
+        content: spec.content,
+        mode: "0644",
+        owner: "0",
+        group: "0",
+      },
     },
   ]);
   expect(commands.map((call) => call.command)).toEqual([
-    `install -d -m 0755 ${shlexQuote("/etc/containers/systemd")}`,
-    "systemctl daemon-reload",
-    `install -d -m 0755 ${shlexQuote("/etc/systemd/system/multi-user.target.wants")} && ln -sfn ${shlexQuote("/run/systemd/generator/httpbin.service")} ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
-    `systemctl start ${shlexQuote("httpbin.service")}`,
-    `cat ${shlexQuote("/etc/containers/systemd/httpbin.container")}`,
-    `systemctl show ${shlexQuote("httpbin.service")} --property=LoadState,ActiveState,UnitFileState`,
-    `test -L ${shlexQuote("/etc/systemd/system/multi-user.target.wants/httpbin.service")}`,
+    ["install", "-d", "-m", "0755", "/etc/containers/systemd"],
+    ["systemctl", "daemon-reload"],
+    [
+      "install",
+      "-d",
+      "-m",
+      "0755",
+      "/etc/systemd/system/multi-user.target.wants",
+    ],
+    [
+      "ln",
+      "-sfn",
+      "/run/systemd/generator/httpbin.service",
+      "/etc/systemd/system/multi-user.target.wants/httpbin.service",
+    ],
+    ["systemctl", "start", "httpbin.service"],
+    ["cat", "/etc/containers/systemd/httpbin.container"],
+    [
+      "systemctl",
+      "show",
+      "httpbin.service",
+      "--property=LoadState,ActiveState,UnitFileState",
+    ],
+    [
+      "test",
+      "-L",
+      "/etc/systemd/system/multi-user.target.wants/httpbin.service",
+    ],
   ]);
 });
 
@@ -125,8 +149,8 @@ it("unit refresh includes declared enablement and active state", async ({
   };
   const converged = fakeContext({
     exec: (command) => {
-      if (command.startsWith("cat ")) return { stdout: content };
-      if (command.startsWith("test ")) return { exitCode: 0 };
+      if (command[0] === "cat") return { stdout: content };
+      if (command[0] === "test") return { exitCode: 0 };
       return {
         stdout:
           "LoadState=loaded\nActiveState=active\nUnitFileState=generated\n",
@@ -135,8 +159,8 @@ it("unit refresh includes declared enablement and active state", async ({
   });
   const drifted = fakeContext({
     exec: (command) => {
-      if (command.startsWith("cat ")) return { stdout: content };
-      if (command.startsWith("test ")) return { exitCode: 1 };
+      if (command[0] === "cat") return { stdout: content };
+      if (command[0] === "test") return { exitCode: 1 };
       return {
         stdout:
           "LoadState=loaded\nActiveState=inactive\nUnitFileState=generated\n",

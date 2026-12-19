@@ -6,7 +6,6 @@ export const dashboardHost: FileResource = {
   key: "/etc/grafana/dashboards/host-overview.json",
   spec: {
     ssh: "athena",
-    sudo: true,
     owner: "0",
     group: "0",
     mode: "0644",

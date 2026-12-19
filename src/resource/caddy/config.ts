@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../../lib/model.ts";
-import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
 import {
@@ -26,7 +25,6 @@ export const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
 }).extend({
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  sudo: z.boolean(),
   preventDestroy: z.boolean().optional(),
 });
 
@@ -75,17 +73,15 @@ export const caddyConfig = defineModel({
   refresh: {
     handler: async ({ ctx, spec }): Promise<CaddyRefreshResult> => {
       const current = await ctx.get<RenderedConfig>("config/current");
-      const svc = shlexQuote(spec.serviceName);
+      const svc = spec.serviceName;
       const activePath = `${spec.configDirectory}/caddy.json`;
       const target = sshTarget(ctx, spec.ssh);
       const remote = await target.exec({
-        command: `sha256sum ${shlexQuote(activePath)}`,
-        sudo: spec.sudo,
+        command: ["sha256sum", activePath],
         okExitCodes: "any",
       });
       const state = await target.exec({
-        command: `systemctl show ${svc} --property=LoadState --value`,
-        sudo: spec.sudo,
+        command: ["systemctl", "show", svc, "--property=LoadState", "--value"],
         okExitCodes: "any",
       });
       const remoteDigest =
@@ -127,13 +123,11 @@ export const caddyConfig = defineModel({
       const candidatePath = `${configDir}/caddy.json.next`;
       const activePath = `${configDir}/caddy.json`;
       const previousPath = `${configDir}/caddy.json.previous`;
-      const svc = shlexQuote(spec.serviceName);
-      const qCandidate = shlexQuote(candidatePath);
+      const svc = spec.serviceName;
       const target = sshTarget(ctx, spec.ssh);
 
       const loadState = await target.exec({
-        command: `systemctl show ${svc} --property=LoadState --value`,
-        sudo: spec.sudo,
+        command: ["systemctl", "show", svc, "--property=LoadState", "--value"],
         okExitCodes: "any",
       });
       const serviceLoadState = loadState.stdout.trim();
@@ -149,15 +143,25 @@ export const caddyConfig = defineModel({
 
       try {
         await target.exec({
-          command: `install -d -o 0 -g 1000 -m 0750 ${shlexQuote(configDir)}`,
-          sudo: spec.sudo,
+          command: [
+            "install",
+            "-d",
+            "-o",
+            "0",
+            "-g",
+            "1000",
+            "-m",
+            "0750",
+            configDir,
+          ],
         });
         await ctx.objectClient(file, candidatePath).apply({
           spec: {
             ssh: spec.ssh,
             content: json,
-            sudo: spec.sudo,
             mode: "0644",
+            owner: "0",
+            group: "0",
           },
         });
 
@@ -175,10 +179,7 @@ export const caddyConfig = defineModel({
             "validate",
             "--config",
             "/etc/caddy/caddy.json",
-          ]
-            .map(shlexQuote)
-            .join(" "),
-          sudo: spec.sudo,
+          ],
           timeoutSec: 300,
           okExitCodes: "any",
         });
@@ -189,34 +190,29 @@ export const caddyConfig = defineModel({
         }
 
         const previousState = await target.exec({
-          command: `test -f ${shlexQuote(activePath)}`,
-          sudo: spec.sudo,
+          command: ["test", "-f", activePath],
           okExitCodes: [0, 1],
         });
         hadPrevious = previousState.exitCode === 0;
         await target.exec({
           command: hadPrevious
-            ? `cp -f ${shlexQuote(activePath)} ${shlexQuote(previousPath)}`
-            : `rm -f ${shlexQuote(previousPath)}`,
-          sudo: spec.sudo,
+            ? ["cp", "-f", activePath, previousPath]
+            : ["rm", "-f", previousPath],
         });
 
         await target.exec({
-          command: `mv -f ${qCandidate} ${shlexQuote(activePath)}`,
-          sudo: spec.sudo,
+          command: ["mv", "-f", candidatePath, activePath],
         });
         activated = true;
 
         if (serviceAvailable) {
           await target.exec({
-            command: `systemctl reload ${svc}`,
-            sudo: spec.sudo,
+            command: ["systemctl", "reload", svc],
           });
         }
 
         const digestResult = await target.exec({
-          command: `sha256sum ${shlexQuote(activePath)}`,
-          sudo: spec.sudo,
+          command: ["sha256sum", activePath],
         });
         const remoteDigest = digestResult.stdout.trim().split(/\s+/)[0];
         if (remoteDigest !== digest) {
@@ -240,17 +236,15 @@ export const caddyConfig = defineModel({
       } catch (error) {
         if (activated) {
           const rollbackCommand = hadPrevious
-            ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
-            : `rm -f ${shlexQuote(activePath)}`;
+            ? ["mv", "-f", previousPath, activePath]
+            : ["rm", "-f", activePath];
           try {
             await target.exec({
               command: rollbackCommand,
-              sudo: spec.sudo,
             });
             if (serviceAvailable) {
               const rollbackReload = await target.exec({
-                command: `systemctl reload ${svc}`,
-                sudo: spec.sudo,
+                command: ["systemctl", "reload", svc],
                 okExitCodes: "any",
               });
               if (rollbackReload.exitCode !== 0) {
@@ -269,8 +263,7 @@ export const caddyConfig = defineModel({
       } finally {
         try {
           await target.exec({
-            command: `rm -f ${qCandidate}`,
-            sudo: spec.sudo,
+            command: ["rm", "-f", candidatePath],
             okExitCodes: "any",
           });
         } catch {
@@ -293,21 +286,18 @@ export const caddyConfig = defineModel({
           `destroy prevented for ${key} (public ingress config)`,
         );
       }
-      const sudo = spec.sudo;
       const activePath = `${spec.configDirectory}/caddy.json`;
       const previousPath = `${spec.configDirectory}/caddy.json.previous`;
       const target = sshTarget(ctx, spec.ssh);
       const hadPrevious = await target.exec({
-        command: `test -f ${shlexQuote(previousPath)}`,
-        sudo,
+        command: ["test", "-f", previousPath],
         okExitCodes: [0, 1],
       });
       await target.exec({
         command:
           hadPrevious.exitCode === 0
-            ? `mv -f ${shlexQuote(previousPath)} ${shlexQuote(activePath)}`
-            : `rm -f ${shlexQuote(activePath)}`,
-        sudo,
+            ? ["mv", "-f", previousPath, activePath]
+            : ["rm", "-f", activePath],
       });
       return { destroyed: true, restoredPrevious: hadPrevious.exitCode === 0 };
     },

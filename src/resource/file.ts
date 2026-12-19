@@ -7,7 +7,6 @@ import {
   type ModelContext,
 } from "../lib/model.ts";
 import { withResolvedSecretContent } from "../lib/secrets.ts";
-import { shlexQuote } from "../lib/ssh.ts";
 import { sshTarget, type SshTarget } from "./ssh.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
@@ -25,20 +24,20 @@ export const FileSpecSchema = z.strictObject({
   secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  sudo: z.boolean().optional(),
   mode: z
     .string()
     .regex(/^[0-7]{3,4}$/)
     .optional(),
-  /** Numeric remote user/group IDs. */
-  owner: z
-    .string()
-    .regex(/^[0-9]+$/)
-    .optional(),
-  group: z
-    .string()
-    .regex(/^[0-9]+$/)
-    .optional(),
+  /**
+   * Numeric remote user ID of the written file.
+   *
+   * The owner is explicit: the file resource never leaves the file owned by
+   * the SSH user, which would let a later reader or writer act on it under
+   * the wrong identity.
+   */
+  owner: z.string().regex(/^[0-9]+$/),
+  /** Numeric remote group ID of the written file. */
+  group: z.string().regex(/^[0-9]+$/),
   /** Terraform-style guard honored by destroy; instance may raise it. */
   preventDestroy: z.boolean().optional(),
 });
@@ -87,11 +86,9 @@ async function desiredDigest(
 async function remoteDigest(
   target: SshTarget,
   path: string,
-  sudo: boolean,
 ): Promise<string | null> {
   const result = await target.exec({
-    command: `sha256sum ${shlexQuote(path)}`,
-    sudo,
+    command: ["sha256sum", "--", path],
     okExitCodes: "any",
     timeoutSec: 60,
   });
@@ -107,16 +104,8 @@ async function remoteMetadata(
   matches: boolean;
   observed: FileRefreshResult["observed"]["metadata"];
 }> {
-  if (
-    spec.mode === undefined &&
-    spec.owner === undefined &&
-    spec.group === undefined
-  ) {
-    return { matches: true, observed: null };
-  }
   const result = await target.exec({
-    command: `stat -c '%a %u %g' ${shlexQuote(path)}`,
-    sudo: spec.sudo ?? false,
+    command: ["stat", "-c", "%a %u %g", "--", path],
     okExitCodes: "any",
     timeoutSec: 60,
   });
@@ -125,8 +114,8 @@ async function remoteMetadata(
   const matches =
     (spec.mode === undefined ||
       Number.parseInt(mode, 8) === Number.parseInt(spec.mode, 8)) &&
-    (spec.owner === undefined || owner === spec.owner) &&
-    (spec.group === undefined || group === spec.group);
+    owner === spec.owner &&
+    group === spec.group;
   return { matches, observed: { mode, owner, group } };
 }
 
@@ -143,7 +132,7 @@ export const file = defineModel({
     handler: async ({ ctx, key, spec }): Promise<FileRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
       const wanted = await desiredDigest(ctx, spec);
-      const digest = await remoteDigest(target, key, spec.sudo ?? false);
+      const digest = await remoteDigest(target, key);
       const metadata = await remoteMetadata(target, key, spec);
       return {
         converged: digest === wanted && metadata.matches,
@@ -154,11 +143,10 @@ export const file = defineModel({
 
   apply: {
     handler: async ({ ctx, key, spec }): Promise<FileApplyResult> => {
-      const sudo = spec.sudo ?? false;
       const path = key;
       const wanted = await desiredDigest(ctx, spec);
       const target = sshTarget(ctx, spec.ssh);
-      const observed = await remoteDigest(target, path, sudo);
+      const observed = await remoteDigest(target, path);
       const metadata = await remoteMetadata(target, path, spec);
       if (observed === wanted && metadata.matches) {
         return { changed: false, digest: wanted };
@@ -173,9 +161,8 @@ export const file = defineModel({
         mode: spec.mode ?? "0644",
         owner: spec.owner,
         group: spec.group,
-        sudo,
       });
-      const digest = await remoteDigest(target, path, sudo);
+      const digest = await remoteDigest(target, path);
       if (digest !== wanted) {
         throw new Error(
           `File ${path} digest after upload ${digest} does not match ${wanted}`,
@@ -193,8 +180,7 @@ export const file = defineModel({
       }
       const target = sshTarget(ctx, spec.ssh);
       await target.exec({
-        command: `rm -f ${shlexQuote(key)}`,
-        sudo: spec.sudo ?? false,
+        command: ["rm", "-f", "--", key],
       });
       return { destroyed: true };
     },

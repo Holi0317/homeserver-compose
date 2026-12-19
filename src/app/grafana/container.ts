@@ -5,7 +5,6 @@ export const container: SystemdUnitResource = {
   key: "grafana.container",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

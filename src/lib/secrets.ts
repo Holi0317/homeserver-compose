@@ -15,19 +15,16 @@ export async function verifyOpReference(
   reference: string,
 ): Promise<void> {
   await ctx.run(async () => {
-    await checkedExecLocal(`op read ${JSON.stringify(reference)} >/dev/null`, {
+    await checkedExecLocal(["op", "read", "--", reference], {
       timeoutSec: 60,
     });
   });
 }
 
 async function readOpSecret(reference: string): Promise<string> {
-  const result = await checkedExecLocal(
-    `op read ${JSON.stringify(reference)}`,
-    {
-      timeoutSec: 60,
-    },
-  );
+  const result = await checkedExecLocal(["op", "read", "--", reference], {
+    timeoutSec: 60,
+  });
   return result.stdout.replace(/\r?\n$/, "");
 }
 

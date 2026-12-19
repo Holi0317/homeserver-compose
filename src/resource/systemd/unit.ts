@@ -2,7 +2,6 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget, type SshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
 
@@ -40,7 +39,6 @@ export const SystemdUnitSpecSchema = z.strictObject({
   ssh: z.string().min(1).optional(),
   /** systemctl target; default derives from the key per generator mapping. */
   serviceUnit: z.string().optional(),
-  sudo: z.boolean().optional(),
   /** Desired systemd enablement; undefined leaves enablement unmanaged. */
   enabled: z.boolean().optional(),
   /** Desired process state; undefined leaves active state unmanaged. */
@@ -150,11 +148,9 @@ async function setEnablement(
   spec: SystemdUnitSpec,
   enabled: boolean,
 ): Promise<void> {
-  const sudo = spec.sudo ?? true;
   if (!isQuadlet(key)) {
     await target.exec({
-      command: `systemctl ${enabled ? "enable" : "disable"} ${shlexQuote(serviceUnit)}`,
-      sudo,
+      command: ["systemctl", enabled ? "enable" : "disable", serviceUnit],
       timeoutSec: 60,
     });
     return;
@@ -164,20 +160,25 @@ async function setEnablement(
     spec.content === undefined
       ? ["default.target"]
       : wantedByTargets(spec.content);
-  const commands = targets.map((wantedBy) => {
+  for (const wantedBy of targets) {
     const wantsDirectory = `/etc/systemd/system/${wantedBy}.wants`;
     const link = `${wantsDirectory}/${serviceUnit}`;
-    if (!enabled) return `rm -f ${shlexQuote(link)}`;
-    return [
-      `install -d -m 0755 ${shlexQuote(wantsDirectory)}`,
-      `ln -sfn ${shlexQuote(`/run/systemd/generator/${serviceUnit}`)} ${shlexQuote(link)}`,
-    ].join(" && ");
-  });
-  await target.exec({
-    command: commands.join(" && "),
-    sudo,
-    timeoutSec: 60,
-  });
+    if (enabled) {
+      await target.exec({
+        command: ["install", "-d", "-m", "0755", wantsDirectory],
+        timeoutSec: 60,
+      });
+      await target.exec({
+        command: ["ln", "-sfn", `/run/systemd/generator/${serviceUnit}`, link],
+        timeoutSec: 60,
+      });
+    } else {
+      await target.exec({
+        command: ["rm", "-f", link],
+        timeoutSec: 60,
+      });
+    }
+  }
 }
 
 export const systemdUnit = defineModel({
@@ -208,15 +209,15 @@ export const systemdUnit = defineModel({
               ssh: spec.ssh,
               content: spec.content,
               secretReferences: spec.secretReferences,
-              sudo: spec.sudo,
+              owner: "0",
+              group: "0",
             },
           });
         present = observed.observed.digest !== null;
         contentMatch = observed.converged;
       } else {
         const existing = await target.exec({
-          command: `cat ${shlexQuote(unitFilePath(key))}`,
-          sudo: spec.sudo ?? false,
+          command: ["cat", unitFilePath(key)],
           okExitCodes: "any",
           timeoutSec: 60,
         });
@@ -227,10 +228,11 @@ export const systemdUnit = defineModel({
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
       const show = await target.exec({
         command: [
-          `systemctl show ${shlexQuote(serviceUnit)}`,
+          "systemctl",
+          "show",
+          serviceUnit,
           "--property=LoadState,ActiveState,UnitFileState",
-        ].join(" "),
-        sudo: spec.sudo ?? false,
+        ],
         okExitCodes: "any",
         timeoutSec: 60,
       });
@@ -255,19 +257,20 @@ export const systemdUnit = defineModel({
             spec.content === undefined
               ? ["default.target"]
               : wantedByTargets(spec.content);
-          const command = targets
-            .map((wantedBy) => {
-              const link = `/etc/systemd/system/${wantedBy}.wants/${serviceUnit}`;
-              return `test ${spec.enabled ? "-L" : "! -e"} ${shlexQuote(link)}`;
-            })
-            .join(" && ");
-          const links = await target.exec({
-            command,
-            sudo: spec.sudo ?? false,
-            okExitCodes: "any",
-            timeoutSec: 60,
-          });
-          enablementMatch = links.exitCode === 0;
+          for (const wantedBy of targets) {
+            const link = `/etc/systemd/system/${wantedBy}.wants/${serviceUnit}`;
+            const links = await target.exec({
+              command: spec.enabled
+                ? ["test", "-L", link]
+                : ["test", "!", "-e", link],
+              okExitCodes: "any",
+              timeoutSec: 60,
+            });
+            if (links.exitCode !== 0) {
+              enablementMatch = false;
+              break;
+            }
+          }
         } else {
           const enabled =
             serviceState?.enabled === "enabled" ||
@@ -302,8 +305,7 @@ export const systemdUnit = defineModel({
         }
         const directory = unitPath.slice(0, unitPath.lastIndexOf("/"));
         await target.exec({
-          command: `install -d -m 0755 ${shlexQuote(directory)}`,
-          sudo: spec.sudo ?? true,
+          command: ["install", "-d", "-m", "0755", directory],
           timeoutSec: 60,
         });
         const outcome = await ctx.objectClient(file, unitPath).apply({
@@ -311,14 +313,15 @@ export const systemdUnit = defineModel({
             ssh: spec.ssh,
             content: spec.content,
             secretReferences: spec.secretReferences,
-            sudo: spec.sudo,
+            mode: "0644",
+            owner: "0",
+            group: "0",
           },
         });
         changed = outcome.changed;
       }
       await target.exec({
-        command: "systemctl daemon-reload",
-        sudo: spec.sudo ?? true,
+        command: ["systemctl", "daemon-reload"],
       });
       if (spec.enabled !== undefined) {
         await setEnablement(target, key, serviceUnit, spec, spec.enabled);
@@ -331,8 +334,7 @@ export const systemdUnit = defineModel({
             : "stop";
       if (stateAction !== undefined) {
         await target.exec({
-          command: `systemctl ${stateAction} ${shlexQuote(serviceUnit)}`,
-          sudo: spec.sudo ?? true,
+          command: ["systemctl", stateAction, serviceUnit],
           timeoutSec: 600,
         });
       }
@@ -340,8 +342,7 @@ export const systemdUnit = defineModel({
       if (action !== undefined && (changed || force)) {
         if (action !== stateAction) {
           await target.exec({
-            command: `systemctl ${action} ${shlexQuote(serviceUnit)}`,
-            sudo: spec.sudo ?? true,
+            command: ["systemctl", action, serviceUnit],
             timeoutSec: 600,
           });
         }
@@ -357,24 +358,20 @@ export const systemdUnit = defineModel({
       if (prevent) {
         throw new TerminalError(`destroy prevented for ${key}`);
       }
-      const sudo = spec.sudo ?? true;
       const serviceUnit = spec.serviceUnit ?? serviceUnitFor(key);
       const target = sshTarget(ctx, spec.ssh);
       await target.exec({
-        command: `systemctl disable --now ${shlexQuote(serviceUnit)}`,
-        sudo,
+        command: ["systemctl", "disable", "--now", serviceUnit],
         okExitCodes: "any",
       });
       if (isQuadlet(key)) {
         await setEnablement(target, key, serviceUnit, spec, false);
       }
       await target.exec({
-        command: `rm -f ${shlexQuote(unitFilePath(key))}`,
-        sudo,
+        command: ["rm", "-f", unitFilePath(key)],
       });
       await target.exec({
-        command: "systemctl daemon-reload",
-        sudo,
+        command: ["systemctl", "daemon-reload"],
       });
       return { destroyed: true };
     },

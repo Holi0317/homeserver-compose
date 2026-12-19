@@ -17,7 +17,7 @@ interface ExecResult {
 const DIGEST = "a".repeat(64);
 
 function fakeContext(execResults: ExecResult[] = []) {
-  const commands: string[] = [];
+  const commands: string[][] = [];
   const state = new Map<string, unknown>();
   state.set("config/current", {
     digest: DIGEST,
@@ -36,7 +36,7 @@ function fakeContext(execResults: ExecResult[] = []) {
         return { apply: async () => ({ changed: true }) };
       }
       return {
-        exec: async (input: { command: string }) => {
+        exec: async (input: { command: string[] }) => {
           commands.push(input.command);
           const result = execResults[commands.length - 1] ?? {};
           return {
@@ -55,7 +55,6 @@ function fakeContext(execResults: ExecResult[] = []) {
 const routes = modelRoutes(caddyConfig);
 const spec: CaddyConfigSpec = {
   ssh: "athena",
-  sudo: true,
   inventory: { sites: [] },
 };
 
@@ -122,6 +121,34 @@ it("records the candidate path after a validated apply and reload", async ({
     rolledBack: false,
   });
   expect(state.get("deployment/current")).toEqual(result);
+});
+
+it("passes paths and service names as individual arguments when refreshing", async ({
+  expect,
+}) => {
+  const { ctx, commands } = fakeContext([
+    { stdout: `${DIGEST}  /srv/caddy config/caddy.json\n` },
+    { stdout: "loaded\n" },
+  ]);
+
+  await routes.object.refresh(ctx, {
+    spec: {
+      ...spec,
+      configDirectory: "/srv/caddy config",
+      serviceName: "caddy-instance.service",
+    },
+  });
+
+  expect(commands).toEqual([
+    ["sha256sum", "/srv/caddy config/caddy.json"],
+    [
+      "systemctl",
+      "show",
+      "caddy-instance.service",
+      "--property=LoadState",
+      "--value",
+    ],
+  ]);
 });
 
 it("omits enabled sites without an exposure from render metadata", async ({

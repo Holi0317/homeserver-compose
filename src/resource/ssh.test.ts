@@ -3,7 +3,13 @@ import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import { createSshProfileRegistry } from "../config/ssh.ts";
 import { modelRoutes } from "../lib/model.ts";
-import type { SshProfile, SshRunOptions, SshTransport } from "../lib/ssh.ts";
+import type {
+  LocalProducer,
+  RemoteCommand,
+  SshProfile,
+  SshRunOptions,
+  SshTransport,
+} from "../lib/ssh.ts";
 import { createSshModel } from "./ssh.ts";
 
 const FINGERPRINT = `SHA256:${"A".repeat(43)}`;
@@ -14,14 +20,15 @@ const PROFILE: SshProfile = {
   user: "root",
   hostKeyFingerprint: FINGERPRINT,
   connectTimeoutSec: 30,
+  sudo: false,
 };
 
 /** One recorded transport call. */
 interface RecordedCall {
   kind: "exec" | "pipe" | "writeFile" | "probe";
   profile: SshProfile;
-  command?: string;
-  localPrefix?: string;
+  command?: RemoteCommand;
+  localPrefix?: LocalProducer;
   path?: string;
   content?: string;
   options: SshRunOptions & {
@@ -105,7 +112,7 @@ it("exec runs the command against the resolved profile", async ({ expect }) => {
 
   const result = await routes.object.exec(fakeContext("athena"), {
     spec: { profile: "athena" },
-    command: "hostname",
+    command: ["hostname"],
   });
 
   expect(result).toEqual({
@@ -116,7 +123,7 @@ it("exec runs the command against the resolved profile", async ({ expect }) => {
   });
   expect(calls.length).toBe(1);
   expect(calls[0].kind).toBe("exec");
-  expect(calls[0].command).toBe("hostname");
+  expect(calls[0].command).toEqual(["hostname"]);
   expect(calls[0].profile).toEqual(PROFILE);
 });
 
@@ -128,13 +135,27 @@ it("exec passes the privilege and timeout options through", async ({
 
   await modelRoutes(ssh).object.exec(fakeContext("athena"), {
     spec: { profile: "athena" },
-    command: "systemctl daemon-reload",
+    command: ["systemctl", "daemon-reload"],
     sudo: true,
     timeoutSec: 120,
   });
 
   expect(calls[0].options.sudo).toBe(true);
   expect(calls[0].options.timeoutSec).toBe(120);
+});
+
+it("exec leaves the privilege unset so the profile decides", async ({
+  expect,
+}) => {
+  const { transport, calls } = fakeTransport();
+  const { ssh } = createSshModel(transport, testRegistry());
+
+  await modelRoutes(ssh).object.exec(fakeContext("athena"), {
+    spec: { profile: "athena" },
+    command: ["hostname"],
+  });
+
+  expect(calls[0].options.sudo).toBeUndefined();
 });
 
 it("exec fails when the command exits non-zero", async ({ expect }) => {
@@ -144,7 +165,7 @@ it("exec fails when the command exits non-zero", async ({ expect }) => {
   await expect(() =>
     modelRoutes(ssh).object.exec(fakeContext("athena"), {
       spec: { profile: "athena" },
-      command: "false",
+      command: ["false"],
     }),
   ).rejects.toThrow(/command failed \(exit 1\)/);
 });
@@ -155,7 +176,7 @@ it("exec accepts an explicitly allowed exit code", async ({ expect }) => {
 
   const result = await modelRoutes(ssh).object.exec(fakeContext("athena"), {
     spec: { profile: "athena" },
-    command: "systemctl is-active caddy",
+    command: ["systemctl", "is-active", "caddy"],
     okExitCodes: "any",
   });
 
@@ -194,14 +215,16 @@ it("pipeExec pipes a local command into the remote one", async ({ expect }) => {
 
   const result = await modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
     spec: { profile: "athena" },
-    localPrefix: "op read reference",
-    command: "podman secret create -",
+    localPrefix: { argv: ["op", "read", "--", "reference"] },
+    command: ["podman", "secret", "create", "-"],
   });
 
   expect(result.stdout).toBe("secret-id");
   expect(calls[0].kind).toBe("pipe");
-  expect(calls[0].localPrefix).toBe("op read reference");
-  expect(calls[0].command).toBe("podman secret create -");
+  expect(calls[0].localPrefix).toEqual({
+    argv: ["op", "read", "--", "reference"],
+  });
+  expect(calls[0].command).toEqual(["podman", "secret", "create", "-"]);
 });
 
 it("an unknown profile fails permanently", async ({ expect }) => {
@@ -211,7 +234,7 @@ it("an unknown profile fails permanently", async ({ expect }) => {
   await expect(() =>
     modelRoutes(ssh).object.exec(fakeContext("athena"), {
       spec: { profile: "uranus" },
-      command: "hostname",
+      command: ["hostname"],
     }),
   ).rejects.toThrow(TerminalError);
 });

@@ -47,8 +47,50 @@ it("a profile resolves to its connection details", ({ expect }) => {
     user: "root",
     hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
     connectTimeoutSec: 30,
+    sudo: false,
   });
   expect(registry.resolve("athena")).toEqual(registry.resolve());
+});
+
+it("a profile carries its privilege", ({ expect }) => {
+  const registry = createSshProfileRegistry({
+    defaultProfile: "athena",
+    profiles: [
+      {
+        name: "athena",
+        host: "athena.example",
+        port: 22,
+        user: "root",
+        hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+        sudo: true,
+      },
+    ],
+  });
+
+  expect(registry.resolve().sudo).toBe(true);
+});
+
+it("a profile without a privilege flag is unprivileged", ({ expect }) => {
+  const registry = createSshProfileRegistry({
+    defaultProfile: "athena",
+    profiles: [
+      {
+        name: "athena",
+        host: "athena.example",
+        port: 22,
+        user: "root",
+        hostKeyFingerprint: `SHA256:${"A".repeat(43)}`,
+      },
+    ],
+  });
+
+  expect(registry.resolve().sudo).toBe(false);
+});
+
+it("the athena profile is privileged", ({ expect }) => {
+  const registry = loadSshProfileRegistry();
+
+  expect(registry.resolve("athena").sudo).toBe(true);
 });
 
 it("a profile may shorten the connection window", ({ expect }) => {

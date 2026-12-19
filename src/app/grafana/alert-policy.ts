@@ -5,7 +5,6 @@ export const alertPolicy: FileResource = {
   key: "/etc/grafana/provisioning/alerting/policies.yaml",
   spec: {
     ssh: "athena",
-    sudo: true,
     owner: "0",
     group: "0",
     mode: "0644",

@@ -60,6 +60,7 @@ export function createSshProfileRegistry(
       user: entry.user,
       hostKeyFingerprint: entry.hostKeyFingerprint,
       connectTimeoutSec: entry.connectTimeoutSec,
+      sudo: entry.sudo,
     };
   }
   if (profiles[parsed.defaultProfile] === undefined) {

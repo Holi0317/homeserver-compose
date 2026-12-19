@@ -1,12 +1,10 @@
 import * as z from "zod";
 import type { ExclusiveHandlerContext } from "../../lib/model.ts";
-import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget, type SshExecResult, type SshTarget } from "../ssh.ts";
 
 export const PostgresTargetSpecSchema = z.strictObject({
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  sudo: z.boolean().optional(),
   /** Per-command timeout passed to the SSH model. */
   timeoutSeconds: z.number().int().positive().default(300),
   /** Name of the running PostgreSQL container. */
@@ -29,8 +27,18 @@ export function pgLiteral(value: string): string {
  * Build a plain argv chain inside the managed container. SQL is supplied on
  * stdin, never interpolated into the remote shell command.
  */
-export function psqlCommand(containerName: string, database: string): string {
-  return `podman exec -i ${shlexQuote(containerName)} psql -U postgres -d ${pgIdent(database)}`;
+export function psqlCommand(containerName: string, database: string): string[] {
+  return [
+    "podman",
+    "exec",
+    "-i",
+    containerName,
+    "psql",
+    "-U",
+    "postgres",
+    "-d",
+    database,
+  ];
 }
 
 const SCRAM_ITERATIONS = 4096;
@@ -110,11 +118,15 @@ export async function execPsql(
   options: { tuplesOnly?: boolean } = {},
 ): Promise<SshExecResult> {
   const target: SshTarget = sshTarget(ctx, spec.ssh);
-  const flags = options.tuplesOnly ? " -At" : "";
+  const flags = options.tuplesOnly ? ["-At"] : [];
   return await target.pipeExec({
-    localPrefix: `printf '%s\\n' ${shlexQuote(sql)}`,
-    command: `${psqlCommand(spec.containerName ?? "postgres", database)}${flags} -v ON_ERROR_STOP=1`,
-    sudo: spec.sudo ?? false,
+    localPrefix: { text: `${sql}\n` },
+    command: [
+      ...psqlCommand(spec.containerName ?? "postgres", database),
+      ...flags,
+      "-v",
+      "ON_ERROR_STOP=1",
+    ],
     timeoutSec: spec.timeoutSeconds ?? 300,
   });
 }

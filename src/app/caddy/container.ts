@@ -9,7 +9,6 @@ export const container: SystemdUnitResource = {
   key: "caddy.container",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

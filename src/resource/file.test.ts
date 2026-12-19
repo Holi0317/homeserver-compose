@@ -29,9 +29,9 @@ function fakeContext(
     clear: (stateKey: string) => state.delete(stateKey),
     objectClient() {
       return {
-        exec: async (input: { command: string }) => {
+        exec: async (input: { command: string[] }) => {
           remoteReads += 1;
-          if (input.command.startsWith("stat ")) {
+          if (input.command[0] === "stat") {
             return {
               stdout: options.metadata
                 ? `${options.metadata.mode} ${options.metadata.owner} ${options.metadata.group}\n`
@@ -71,8 +71,11 @@ it("file refresh records observation without mutating the remote file", async ({
 }) => {
   const content = "managed content\n";
   const digest = createHash("sha256").update(content).digest("hex");
-  const { ctx, writes, remoteReads } = fakeContext({ digest });
-  const spec: FileSpec = { ssh: "athena", content };
+  const { ctx, writes, remoteReads } = fakeContext({
+    digest,
+    metadata: { mode: "644", owner: "0", group: "0" },
+  });
+  const spec: FileSpec = { ssh: "athena", content, owner: "0", group: "0" };
 
   const result = await routes.object.refresh(ctx, { spec });
   const readsBeforeStatus = remoteReads();
@@ -92,7 +95,7 @@ it("file apply failure persists a redacted spec and sanitized error", async ({
 }) => {
   const content = "credential=do-not-persist";
   const { ctx } = fakeContext({ writeError: true });
-  const spec: FileSpec = { ssh: "athena", content };
+  const spec: FileSpec = { ssh: "athena", content, owner: "0", group: "0" };
 
   await expect(() => routes.object.apply(ctx, { spec })).rejects.toThrow(
     /do-not-persist/,
@@ -123,7 +126,6 @@ it("file apply corrects metadata drift even when content matches", async ({
   });
   const spec: FileSpec = {
     ssh: "athena",
-    sudo: true,
     content,
     mode: "0644",
     owner: "65534",

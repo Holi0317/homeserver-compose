@@ -50,6 +50,49 @@ retries, output capture, and per-host audit resources. The local package is an
 adapter around that model-method interface; it is not another SSH client and
 not a Swamp model.
 
+## Remote execution substrate
+
+Remote commands run through a small program on the target, not through the
+target's login shell. The program is a single-file, stdlib-only Python 3
+script that the transport installs on the target and verifies by sha256 before
+use.
+
+The rules:
+
+1. The transport installs the runner at a fixed path per target and compares
+   the sha256 of the file in this repository with the digest on the target. A
+   mismatch reinstalls the runner before the next invocation. On a privileged
+   profile the path is root-owned and the digest is checked as root: a runner
+   in a user-writable directory would be a privilege escalation.
+2. Every invocation sends a constant command string, `exec python3 <runner
+   path>`. No dynamic value ever appears in shell source.
+3. The request travels on the channel's stdin as a length-prefixed JSON
+   document: `{ v, argv | script, env, cwd, umask, stdin, timeoutMs }`. The
+   child's own stdin follows the request when the request asks for it.
+4. `argv` mode executes the program directly, without a shell and without
+   quoting. `script` mode runs the script through `sh -c` with the environment
+   set in the child process.
+5. The result returns as a nonce-prefixed JSON trailer on stderr. The nonce
+   comes from the request, so child output cannot be mistaken for the
+   trailer.
+6. The request carries a protocol version. A runner that reports a different
+   version fails the invocation instead of guessing.
+7. The profile's privilege wraps the runner process, `sudo -n python3 <runner
+   path>`. The runner never escalates the command it runs.
+8. The runner builds the child's environment from an explicit base (PATH,
+   HOME, USER, LOGNAME, SHELL, LANG) and overlays the requested environment on
+   it. The base does not come from the runner process, so a command behaves the
+   same whether or not the profile is privileged: `sudo` resets the
+   environment, and inheriting it would change HOME and PATH silently.
+
+SSH environment requests are not part of this design. `AcceptEnv` defaults to
+`TERM`, and the client sends environment requests without asking for a reply,
+so the target drops them. The runner sets the environment of the child process
+instead, which is how arbitrary environment reaches the command.
+
+The runner is the transport's execution substrate and belongs to the transport
+owner. The Swamp stack and the Restate stack must run the same runner bytes.
+
 ## Principles
 
 ### One transport owner
@@ -81,9 +124,9 @@ remote:
 ```
 
 `fleet` describes the referenced model. `host` identifies the fleet member.
-Transport settings such as identity, port, Tailscale, and retry policy remain in
-the fleet definition. Domain settings such as `userMode`, `unitName`, database
-name, and container name remain in the owning model.
+Transport settings such as identity, port, Tailscale, privilege, and retry
+policy remain in the fleet definition. Domain settings such as `userMode`,
+`unitName`, database name, and container name remain in the owning model.
 
 On the Restate stack the same rule holds with a different shape: the resource
 spec names a connection profile, and the profile carries the transport
@@ -94,9 +137,10 @@ ssh: athena            # profile name from config/ssh.yaml
 ```
 
 `config/ssh.yaml` is the deployment configuration of the transport. It holds
-one entry per profile (host, port, user, pinned host key fingerprint) and the
-`defaultProfile` used by resources that name none. Profiles are configuration,
-not code: adding a host is an edit of that file, validated when it is loaded.
+one entry per profile (host, port, user, pinned host key fingerprint, privilege)
+and the `defaultProfile` used by resources that name none. Profiles are
+configuration, not code: adding a host is an edit of that file, validated when
+it is loaded.
 
 ### The `Ssh` model
 
@@ -133,6 +177,20 @@ Rules:
    connection fails with a message that names the target and says that the
    host may require interactive authentication: the failure needs attention,
    and the retry of the invocation opens a fresh window for it.
+8. Privilege belongs to the profile. The profile's `sudo` flag decides whether
+   remote commands run through `sudo -n`. A command may ask for less privilege
+   than the profile grants; it may never ask for more. The profile is the
+   ceiling, so no caller can escalate past the connection it was given.
+9. A resource spec carries no privilege of its own. The caddy config, file,
+   podman secret, postgres, and systemd resources dropped their `sudo` field,
+   so the profile decides their privilege and a new resource cannot inherit a
+   broken default. The `Ssh` model keeps `sudo` on its command arguments as an
+   override, for the rare case that asks for less than the profile grants.
+10. A file carries its ownership explicitly. The file resource requires the
+    numeric owner and group of the file it writes, so a file never ends up
+    owned by the SSH user by accident: the build context that the container
+    build reads is root-owned, and a file the SSH user owns would be a file
+    the SSH user could rewrite.
 
 ### Keep the adapter API smaller than Swamp's context
 

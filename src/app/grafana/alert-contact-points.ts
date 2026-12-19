@@ -5,7 +5,6 @@ export const alertContactPoints: FileResource = {
   key: "/etc/grafana/provisioning/alerting/contact-points.yaml",
   spec: {
     ssh: "athena",
-    sudo: true,
     owner: "65534",
     group: "65534",
     mode: "0600",

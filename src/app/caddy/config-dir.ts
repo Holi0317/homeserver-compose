@@ -8,7 +8,6 @@ export const configDir: SystemdUnitResource = {
   key: "caddy-config-dir.service",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

@@ -5,7 +5,6 @@ export const dashboardProvider: FileResource = {
   key: "/etc/grafana/provisioning/dashboards/provider.yml",
   spec: {
     ssh: "athena",
-    sudo: true,
     owner: "0",
     group: "0",
     mode: "0644",

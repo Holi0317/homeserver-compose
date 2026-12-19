@@ -8,7 +8,6 @@ export const tailscaleServe: SystemdUnitResource = {
   key: "tailscale-serve.service",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

@@ -2,7 +2,6 @@ import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
 import { verifyOpReference } from "../../lib/secrets.ts";
-import { shlexQuote } from "../../lib/ssh.ts";
 import { sshTarget } from "../ssh.ts";
 
 /**
@@ -22,7 +21,6 @@ export const PodmanSecretSpecSchema = z.strictObject({
   opReference: z.string().min(1),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  sudo: z.boolean().optional(),
   preventDestroy: z.boolean().optional(),
 });
 
@@ -54,8 +52,7 @@ export const podmanSecret = defineModel({
       await verifyOpReference(ctx, spec.opReference);
       const target = sshTarget(ctx, spec.ssh);
       const inspected = await target.exec({
-        command: `podman secret inspect ${shlexQuote(key)}`,
-        sudo: spec.sudo ?? false,
+        command: ["podman", "secret", "inspect", "--", key],
         okExitCodes: "any",
       });
       const exists = inspected.exitCode === 0;
@@ -71,15 +68,16 @@ export const podmanSecret = defineModel({
 
   apply: {
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretApplyResult> => {
-      const sudo = spec.sudo ?? false;
       await verifyOpReference(ctx, spec.opReference);
       const target = sshTarget(ctx, spec.ssh);
 
       // Keep op's value in the pipe; only Podman's non-secret ID is returned.
       const secretId = await target.pipeExec({
-        localPrefix: `op read ${JSON.stringify(spec.opReference)} | tr -d '\\r\\n'`,
-        command: `podman secret create --replace ${shlexQuote(key)} -`,
-        sudo,
+        localPrefix: {
+          argv: ["op", "read", "--", spec.opReference],
+          stripNewlines: true,
+        },
+        command: ["podman", "secret", "create", "--replace", key, "-"],
         timeoutSec: 120,
       });
       if (secretId.exitCode !== 0 || secretId.stdout.trim() === "") {
@@ -99,8 +97,7 @@ export const podmanSecret = defineModel({
       }
       const target = sshTarget(ctx, spec.ssh);
       await target.exec({
-        command: `podman secret rm ${shlexQuote(key)}`,
-        sudo: spec.sudo ?? false,
+        command: ["podman", "secret", "rm", "--", key],
         okExitCodes: "any",
       });
       return { destroyed: true };

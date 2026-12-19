@@ -5,7 +5,6 @@ export const role: PostgresRoleResource = {
   key: "grafana.role",
   spec: {
     ssh: "athena",
-    sudo: true,
     roleName: "grafana",
     login: true,
     inherit: false,

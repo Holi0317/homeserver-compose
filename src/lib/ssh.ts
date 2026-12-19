@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { Transform } from "node:stream";
 import * as z from "zod";
 import {
   Client,
@@ -36,13 +37,26 @@ export const SshProfileSchema = z.strictObject({
    * has to be long enough to complete that authentication.
    */
   connectTimeoutSec: z.number().int().positive().default(30),
+  /**
+   * Whether remote commands on this target run through `sudo -n`.
+   *
+   * The profile holds the privilege of the connection. A command may ask for
+   * less of it, never for more.
+   */
+  sudo: z.boolean().default(false),
 });
 
 export type SshProfile = z.infer<typeof SshProfileSchema>;
 
 /** Options of one remote command. */
 export interface SshRunOptions {
-  /** Run the command through `sudo -n`. */
+  /**
+   * Override the privilege of the profile.
+   *
+   * `undefined` inherits the privilege of the profile, `false` opts out of
+   * it. The profile is the ceiling: no command gains privilege the profile
+   * does not grant.
+   */
   sudo?: boolean;
   /** Wall-clock limit of the command, in seconds. */
   timeoutSec?: number;
@@ -50,9 +64,13 @@ export interface SshRunOptions {
   shell?: ShellSpec;
 }
 
-export function shlexQuote(value: string): string {
+function shlexQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`;
 }
+
+export type RemoteCommand = string[] | { script: string };
+export type LocalProducer =
+  { argv: string[]; stripNewlines?: boolean } | { text: string };
 
 interface Exit {
   code?: number;
@@ -252,7 +270,7 @@ function executeOnConnection(
   command: string,
   timeoutSec: number,
   maxBuffer: number,
-  localPrefix?: string,
+  localPrefix?: LocalProducer,
 ): Promise<RemoteRunResult> {
   const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
   const run = (): void => {
@@ -350,27 +368,61 @@ function executeOnConnection(
       });
       channel.once("close", () => {
         channelClosed = true;
-        if (producer !== undefined && !producerClosed) {
+        if (
+          producer !== undefined &&
+          !producerClosed &&
+          producer.exitCode === null &&
+          producer.signalCode === null
+        ) {
           producer.kill("SIGTERM");
         }
         maybeFinish();
       });
 
       if (localPrefix !== undefined) {
-        producer = spawn("sh", ["-c", localPrefix], {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        producer.once("error", fail);
-        producer.once("close", () => {
+        if ("text" in localPrefix) {
+          channel.end(localPrefix.text);
           producerClosed = true;
-          maybeFinish();
-        });
-        producer.stdout?.on("error", fail);
-        producer.stderr?.on("data", (data: Buffer | string) =>
-          append(localStderr, data),
-        );
-        producer.stderr?.on("error", fail);
-        producer.stdout?.pipe(channel);
+        } else {
+          const [binary, ...args] = localPrefix.argv;
+          producer = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
+          producer.once("error", fail);
+          producer.once("close", (code, signal) => {
+            producerClosed = true;
+            if (code !== 0 || signal !== null) {
+              fail(
+                new Error(
+                  `Local producer failed (exit ${code}, signal ${signal})`,
+                ),
+              );
+              return;
+            }
+            maybeFinish();
+          });
+          producer.stdout?.on("error", fail);
+          producer.stderr?.on("data", (data: Buffer | string) =>
+            append(localStderr, data),
+          );
+          producer.stderr?.on("error", fail);
+          if (localPrefix.stripNewlines) {
+            const filter = new Transform({
+              transform(chunk: Buffer, _encoding, callback) {
+                callback(
+                  null,
+                  Buffer.from(
+                    chunk.filter((byte) => byte !== 10 && byte !== 13),
+                  ),
+                );
+              },
+            });
+            filter.on("error", fail);
+            producer.stdout?.pipe(filter).pipe(channel);
+          } else {
+            producer.stdout?.pipe(channel);
+          }
+        }
+      } else {
+        channel.end();
       }
     });
   };
@@ -378,7 +430,10 @@ function executeOnConnection(
   return promise;
 }
 
-function shellInvocation(command: string, shell: ShellSpec = {}): string {
+function shellInvocation(
+  command: RemoteCommand,
+  shell: ShellSpec = {},
+): string {
   const binary = shell.binary ?? "/bin/sh";
   if (binary.length === 0) {
     throw new TypeError("Shell binary must not be empty");
@@ -414,23 +469,37 @@ function shellInvocation(command: string, shell: ShellSpec = {}): string {
     setup.push(`umask ${shell.umask}`);
   }
 
-  const script =
-    setup.length === 0
-      ? command
-      : command.length === 0
-        ? setup.join(" && ")
-        : `${setup.join(" && ")} && ${command}`;
+  const body = Array.isArray(command)
+    ? `exec ${command.map(shlexQuote).join(" ")}`
+    : command.script;
+  const script = [...setup, body].join(" && ");
   return `${shlexQuote(binary)} -c ${shlexQuote(script)}`;
+}
+
+/**
+ * Resolve the privilege of one command.
+ *
+ * The profile holds the privilege of the connection; a command may ask for
+ * less of it but never for more. `undefined` inherits the profile, `false`
+ * opts out of it.
+ */
+export function resolvePrivilege(
+  profile: SshProfile,
+  override: boolean | undefined,
+): boolean {
+  return profile.sudo && override !== false;
 }
 
 /** Run one command on the target through an explicit shell; sudo wraps the shell process. */
 export async function exec(
   profile: SshProfile,
-  command: string,
-  { sudo = false, timeoutSec = 300, shell }: SshRunOptions = {},
+  command: RemoteCommand,
+  { sudo, timeoutSec = 300, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(command, shell);
-  const target = sudo ? `sudo -n ${invocation}` : invocation;
+  const target = resolvePrivilege(profile, sudo)
+    ? `sudo -n ${invocation}`
+    : invocation;
   return withConnection(profile, (connection) =>
     executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
   );
@@ -438,13 +507,13 @@ export async function exec(
 
 /** Run one shell command locally on the laptop (op CLI, pipes into ssh). */
 export async function execLocal(
-  command: string,
+  command: string[],
   { timeoutSec = 300 }: { timeoutSec?: number } = {},
 ): Promise<RemoteRunResult> {
   const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
   execFile(
-    "sh",
-    ["-c", command],
+    command[0],
+    command.slice(1),
     { timeout: timeoutSec * 1000, maxBuffer: 16 * 1024 * 1024 },
     (error, stdout, stderr) => {
       if (error === undefined || error === null) {
@@ -458,24 +527,26 @@ export async function execLocal(
 }
 
 export async function checkedExecLocal(
-  command: string,
+  command: string[],
   options: { okExitCodes?: number[] | "any"; timeoutSec?: number } = {},
 ): Promise<RemoteRunResult> {
   const { okExitCodes, ...rest } = options;
   const result = await execLocal(command, rest);
-  assertOk(command, result, okExitCodes);
+  assertOk(command[0], result, okExitCodes);
   return result;
 }
 
 /** Run a local shell prefix and pipe its stdout through a remote ShellSpec. */
 export async function pipeIntoSsh(
   profile: SshProfile,
-  localPrefix: string,
-  remoteCommand: string,
-  { sudo = false, timeoutSec = 120, shell }: SshRunOptions = {},
+  localPrefix: LocalProducer,
+  remoteCommand: RemoteCommand,
+  { sudo, timeoutSec = 120, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
   const invocation = shellInvocation(remoteCommand, shell);
-  const target = sudo ? `sudo -n ${invocation}` : invocation;
+  const target = resolvePrivilege(profile, sudo)
+    ? `sudo -n ${invocation}`
+    : invocation;
   return withConnection(profile, (connection) =>
     executeOnConnection(
       connection,
@@ -557,7 +628,7 @@ export async function writeFile(
     mode,
     owner,
     group,
-    sudo = false,
+    sudo,
     timeoutSec = 120,
   }: {
     mode?: string;
@@ -572,19 +643,16 @@ export async function writeFile(
   await withConnection(profile, (connection) =>
     writeSftpOnce(connection, staging, data, timeoutSec),
   );
-  const commands = [`mv -f ${shlexQuote(staging)} ${shlexQuote(remotePath)}`];
-  if (mode !== undefined) {
-    commands.push(`chmod ${mode} ${shlexQuote(remotePath)}`);
+  const commands = [
+    ["mv", "-f", "--", staging, remotePath],
+    ...(mode === undefined ? [] : [["chmod", "--", mode, remotePath]]),
+    ...(owner === undefined ? [] : [["chown", "--", owner, remotePath]]),
+    ...(group === undefined ? [] : [["chgrp", "--", group, remotePath]]),
+  ];
+  for (const command of commands) {
+    const result = await exec(profile, command, { sudo, timeoutSec });
+    assertOk(command[0], result);
   }
-  if (owner !== undefined) {
-    commands.push(`chown ${shlexQuote(owner)} ${shlexQuote(remotePath)}`);
-  }
-  if (group !== undefined) {
-    commands.push(`chgrp ${shlexQuote(group)} ${shlexQuote(remotePath)}`);
-  }
-  const command = commands.join(" && ");
-  const result = await exec(profile, command, { sudo, timeoutSec });
-  assertOk(command, result);
 }
 
 /**
@@ -605,14 +673,14 @@ export interface SshTransport {
   /** Run one command on the target host. */
   exec(
     profile: SshProfile,
-    command: string,
+    command: RemoteCommand,
     options: SshRunOptions,
   ): Promise<RemoteRunResult>;
   /** Run a local command and pipe its stdout into a remote command. */
   pipe(
     profile: SshProfile,
-    localPrefix: string,
-    remoteCommand: string,
+    localPrefix: LocalProducer,
+    remoteCommand: RemoteCommand,
     options: SshRunOptions,
   ): Promise<RemoteRunResult>;
   /** Write a file on the target host, staged and moved into place. */
@@ -624,6 +692,7 @@ export interface SshTransport {
       mode?: string;
       owner?: string;
       group?: string;
+      /** Privilege override; undefined inherits the profile's privilege. */
       sudo?: boolean;
       timeoutSec?: number;
     },

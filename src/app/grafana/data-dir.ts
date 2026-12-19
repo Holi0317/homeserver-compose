@@ -5,7 +5,6 @@ export const dataDir: SystemdUnitResource = {
   key: "grafana-data-dir.service",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     state: "running",
     preventDestroy: true,

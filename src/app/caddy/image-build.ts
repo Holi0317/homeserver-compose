@@ -12,7 +12,6 @@ export const imageBuild: SystemdUnitResource = {
   key: "caddy-cloudflare-ddns.build",
   spec: {
     ssh: "athena",
-    sudo: true,
     enabled: true,
     preventDestroy: true,
     content: `[Unit]
@@ -37,8 +36,9 @@ export const containerfile: FileResource = {
   key: "/srv/persistent/caddy/build/Containerfile",
   spec: {
     ssh: "athena",
-    sudo: true,
     mode: "0644",
+    owner: "0",
+    group: "0",
     preventDestroy: false,
     content: `FROM docker.io/library/caddy:2.11.4-builder AS builder
 
