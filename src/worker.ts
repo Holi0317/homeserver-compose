@@ -2,6 +2,7 @@ import * as restate from "@restatedev/restate-sdk";
 import { appCaddy } from "./app/caddy/workflow.ts";
 import { appGrafana } from "./app/grafana/workflow.ts";
 import { appHttpbin } from "./app/httpbin/workflow.ts";
+import { appVictoriaMetrics } from "./app/victoriametrics/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
 import { file } from "./resource/file.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
@@ -35,6 +36,7 @@ void restate.serve({
     appCaddy,
     appHttpbin,
     appGrafana,
+    appVictoriaMetrics,
   ],
   port: 9080,
 });
