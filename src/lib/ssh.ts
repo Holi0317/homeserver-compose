@@ -417,7 +417,17 @@ function executeOnConnection(
       }
 
       const closed = Promise.withResolvers<void>();
-      ch.once("close", () => {
+      ch.once("close" as string, (code: number | null, signal?: string) => {
+        // ssh2 replays the exit status with the close event: a host that
+        // answers within the same packet batch as the channel open delivers
+        // it before the exit listener above attached, so adopt it then.
+        if (
+          exitCode === null &&
+          signal === undefined &&
+          typeof code === "number"
+        ) {
+          exitCode = code;
+        }
         // The remote side is gone. Stop a producer that is still writing;
         // its close handler reports the failure.
         if (
@@ -619,9 +629,16 @@ function writeSftpOnce(
 /**
  * Write a file on the target host.
  *
- * The content is staged over SFTP and then moved into place with a shell
- * command, so the target path never holds a partially written file. The
- * staging path is random; the move makes the write atomic for the reader.
+ * The content is staged over SFTP in /tmp as the SSH user and then copied
+ * into place by a privileged `install` that carries the mode, owner, and
+ * group in one step, so the destination is owned by its declared owner from
+ * the moment it is created. The staging file is removed afterwards.
+ *
+ * The placement is not atomic: /tmp is a different filesystem than the
+ * destination, so a reader may observe a partially written file during the
+ * copy, and an interrupted copy leaves a truncated file until the next
+ * apply heals it. Nothing reads these files mid-apply; the reloads that
+ * consume them run after apply completes.
  */
 export async function writeFile(
   profile: SshProfile,
@@ -645,10 +662,19 @@ export async function writeFile(
     writeSftpOnce(connection, staging, data, timeoutSec),
   );
   const commands = [
-    ["mv", "-f", "--", staging, remotePath],
-    ...(mode === undefined ? [] : [["chmod", "--", mode, remotePath]]),
-    ...(owner === undefined ? [] : [["chown", "--", owner, remotePath]]),
-    ...(group === undefined ? [] : [["chgrp", "--", group, remotePath]]),
+    [
+      "install",
+      "-m",
+      mode ?? "0600",
+      ...(owner === undefined ? [] : ["-o", owner]),
+      ...(group === undefined ? [] : ["-g", group]),
+      "--",
+      staging,
+      remotePath,
+    ],
+    // install copies rather than moves, and the staging content can carry
+    // secret values, so the staging file must not outlive the write.
+    ["rm", "-f", "--", staging],
   ];
   for (const command of commands) {
     const result = await exec(profile, command, { timeoutSec });

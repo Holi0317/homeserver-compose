@@ -153,7 +153,7 @@ export const file = defineModel({
       }
 
       // The SSH model resolves any secret placeholders inside its run step,
-      // stages the content, and atomically moves it into place.
+      // stages the content, and installs it into place with its metadata.
       await target.writeFile({
         path,
         content: spec.content,
