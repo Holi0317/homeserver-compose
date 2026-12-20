@@ -36,11 +36,9 @@ export const SshSpecSchema = z.strictObject({
 
 export type SshSpec = z.input<typeof SshSpecSchema>;
 
-/** Shell the remote command runs in. */
+/** Shell environment of the remote command. */
 export const SshShellSpecSchema = z.strictObject({
-  /** POSIX shell executable invoked with `-c`; defaults to pinned `/bin/sh`. */
-  binary: z.string().min(1).optional(),
-  /** Environment variables set for the command. */
+  /** Environment variables set for the command, in the child process. */
   env: z.record(z.string(), z.string()).optional(),
   /** Working directory for the command. */
   cwd: z.string().min(1).optional(),

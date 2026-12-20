@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { Server as SshServer, utils, type Connection } from "ssh2";
+import { RUNNER_SOURCE_PATH, runnerSha256 } from "./runner.ts";
 import {
   exec,
   execLocal,
@@ -21,6 +22,17 @@ import {
   writeFile,
   type SshProfile,
 } from "./ssh.ts";
+
+/**
+ * The tests run the real runner: the fake SSH server pipes each channel
+ * into `/bin/sh -c <command>`, so `python3 <runner path>` executes
+ * `runner/offswamp_runner.py` locally and the assertions cover the exact
+ * wire protocol the target sees.
+ */
+
+const RUNNER = RUNNER_SOURCE_PATH;
+const RUNNER_INVOCATION = `python3 '${RUNNER}'`;
+const DIGEST_CHECK = `sha256sum -- '${RUNNER}'`;
 
 /**
  * The subset of the ssh2 server-side SFTP stream that the fake server
@@ -45,15 +57,20 @@ interface SftpTestStream {
   on(event: "CLOSE", listener: (id: number, handle: Buffer) => void): void;
 }
 
-/**
- * Quote a word and wrap argv in a shell invocation the way the transport
- * does, so a test can compare against the exact recorded command.
- */
-function shlexInvocation(argv: string[]): string {
-  const quote = (value: string): string =>
-    `'${value.replaceAll("'", `'\\''`)}'`;
-  const script = `exec ${argv.map(quote).join(" ")}`;
-  return `${quote("/bin/sh")} -c ${quote(script)}`;
+/** One recorded channel: the constant command and the bytes sent to it. */
+interface RecordedExec {
+  command: string;
+  stdin: Buffer[];
+}
+
+/** Decode the runner request one channel carried. */
+function channelRequest(recorded: RecordedExec): {
+  argv?: string[];
+  [field: string]: unknown;
+} {
+  const input = Buffer.concat(recorded.stdin);
+  const length = input.readUInt32BE(0);
+  return JSON.parse(input.subarray(4, 4 + length).toString("utf8"));
 }
 
 /**
@@ -63,18 +80,13 @@ function shlexInvocation(argv: string[]): string {
 async function silentServer(
   connections: Set<Socket>,
 ): Promise<{ server: Server; port: number }> {
-  const server = createServer((socket) => {
-    connections.add(socket);
-    socket.on("close", () => connections.delete(socket));
-  });
+  const server = createServer((socket) => connections.add(socket));
   const { promise, resolve } = Promise.withResolvers<void>();
   server.listen(0, "127.0.0.1", resolve);
   await promise;
   const address = server.address();
-  if (address === null || typeof address !== "object") {
-    server.close();
-    throw new Error("silent SSH server did not expose a TCP port");
-  }
+  if (address === null || typeof address === "string")
+    throw new Error("missing address");
   return { server, port: address.port };
 }
 
@@ -90,21 +102,28 @@ function profileFor(port: number, connectTimeoutSec: number): SshProfile {
 }
 
 /**
- * A server that records the commands it receives and runs them through
- * /bin/sh, so a test can see the exact string the transport sent.
+ * A server that records every channel and runs each command through
+ * /bin/sh, so a test can both read the exact command string and exercise
+ * the runner end to end.
  *
- * With `recordOnly` the commands are recorded and exit 0 without running, and
- * SFTP writes are kept in memory instead of touching the filesystem; this is
- * for commands that only make sense on the target host (chown to another
- * user, paths under /etc).
+ * `recordOnly` records commands and exits 0 without running them, and SFTP
+ * writes stay in memory; `respond` answers matching commands with fixed
+ * stdout before that fallback; `stripSudo` runs `sudo -n` commands without
+ * the prefix, for the hosts where the tests cannot use sudo.
  */
-async function commandServer(options: { recordOnly?: boolean } = {}): Promise<{
+async function commandServer(
+  options: {
+    recordOnly?: boolean;
+    stripSudo?: boolean;
+    respond?: (command: string) => string | undefined;
+  } = {},
+): Promise<{
   profile: SshProfile;
-  commands: string[];
+  execs: RecordedExec[];
   staged: Map<string, Buffer>;
   close: () => void;
 }> {
-  const recordOnly = options.recordOnly ?? false;
+  const { recordOnly = false, respond } = options;
   const staged = new Map<string, Buffer>();
   const hostKey = utils.generateKeyPairSync("ed25519").private;
   const parsed = utils.parseKey(hostKey);
@@ -114,7 +133,7 @@ async function commandServer(options: { recordOnly?: boolean } = {}): Promise<{
     .update(parsed.getPublicSSH())
     .digest("base64")
     .replace(/=+$/, "");
-  const commands: string[] = [];
+  const execs: RecordedExec[] = [];
   const clients = new Set<Connection>();
   const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
     clients.add(client);
@@ -125,14 +144,58 @@ async function commandServer(options: { recordOnly?: boolean } = {}): Promise<{
       client.on("session", (accept) => {
         const session = accept();
         session.on("exec", (acceptExec, _reject, info) => {
-          commands.push(info.command);
+          const recorded: RecordedExec = { command: info.command, stdin: [] };
+          execs.push(recorded);
+          const runCommand =
+            options.stripSudo === true && info.command.startsWith("sudo -n ")
+              ? info.command.slice("sudo -n ".length)
+              : info.command;
           const stream = acceptExec();
-          if (recordOnly) {
+          stream.on("data", (data: Buffer | string) =>
+            recorded.stdin.push(Buffer.from(data)),
+          );
+          const canned = respond?.(runCommand);
+          if (canned !== undefined) {
+            if (canned !== "") stream.write(canned);
             stream.exit(0);
             stream.end();
             return;
           }
-          const child = spawn("/bin/sh", ["-c", info.command]);
+          if (recordOnly) {
+            // Behave like a healthy runner for runner invocations: answer
+            // with a result trailer built from the request's nonce. A
+            // bootstrap command carries no request and exits plainly.
+            stream.once("end", () => {
+              const input = Buffer.concat(recorded.stdin);
+              if (input.length >= 4) {
+                const length = input.readUInt32BE(0);
+                if (input.length >= 4 + length) {
+                  const request = JSON.parse(
+                    input.subarray(4, 4 + length).toString("utf8"),
+                  ) as { nonce?: string };
+                  if (typeof request.nonce === "string") {
+                    stream.stderr.write(
+                      Buffer.from(
+                        `\0offswamp:${request.nonce}:` +
+                          JSON.stringify({
+                            v: 1,
+                            exitCode: 0,
+                            signal: null,
+                            timedOut: false,
+                          }) +
+                          "\n",
+                        "utf8",
+                      ),
+                    );
+                  }
+                }
+              }
+              stream.exit(0);
+              stream.end();
+            });
+            return;
+          }
+          const child = spawn("/bin/sh", ["-c", runCommand]);
           stream.pipe(child.stdin);
           child.stdout.pipe(stream, { end: false });
           child.stderr.pipe(stream.stderr, { end: false });
@@ -205,8 +268,9 @@ async function commandServer(options: { recordOnly?: boolean } = {}): Promise<{
     profile: {
       ...profileFor(address.port, 1),
       hostKeyFingerprint: `SHA256:${fingerprint}`,
+      runnerPath: RUNNER,
     },
-    commands,
+    execs,
     staged,
     close: () => {
       for (const client of clients) client.end();
@@ -261,16 +325,22 @@ describe("silent SSH server", () => {
 });
 
 describe("privilege", () => {
-  it("the profile decides whether the command runs privileged", async ({
+  it("the profile decides whether the runner runs privileged", async ({
     expect,
   }) => {
-    const server = await commandServer();
+    const server = await commandServer({ stripSudo: true });
     try {
-      await exec(server.profile, ["hostname"]);
-      expect(server.commands[0]).not.toMatch(/^sudo /);
+      const privileged = { ...server.profile, sudo: true };
+      const result = await exec(privileged, ["printf", "%s", "hi"]);
+      expect(result.stdout).toBe("hi");
+      expect(server.execs[0]?.command).toBe(`sudo -n ${DIGEST_CHECK}`);
+      expect(server.execs[1]?.command).toBe(`sudo -n ${RUNNER_INVOCATION}`);
 
-      await exec({ ...server.profile, sudo: true }, ["hostname"]);
-      expect(server.commands[1]).toMatch(/^sudo -n /);
+      // Same pooled connection: the runner stays verified, only the
+      // invocation privilege differs.
+      const plain = await exec(server.profile, ["printf", "%s", "hi"]);
+      expect(plain.stdout).toBe("hi");
+      expect(server.execs[2]?.command).toBe(RUNNER_INVOCATION);
     } finally {
       server.close();
     }
@@ -291,23 +361,40 @@ it("passes hostile local arguments literally without a shell", async ({
   expect(result.exitCode).toBe(0);
 });
 
-it("encodes remote argv literally and fails when a producer fails", async ({
+it("carries remote data in the request, never in shell source", async ({
   expect,
 }) => {
   const server = await commandServer();
-  const profile = server.profile;
   try {
     const value = "quote' $(echo injected) ; --";
-    const result = await exec(profile, ["printf", "%s", value]);
+    const result = await exec(server.profile, ["printf", "%s", value]);
     expect(result.stdout).toBe(value);
     const scripted = await exec(
-      profile,
+      server.profile,
       { script: 'printf "%s" "$INPUT"' },
       { shell: { env: { INPUT: value } } },
     );
     expect(scripted.stdout).toBe(value);
+
+    // Every channel command is one of the two constant strings, and the
+    // hostile value travels inside the request JSON.
+    const commands = new Set(server.execs.map((recorded) => recorded.command));
+    expect(commands).toEqual(new Set([DIGEST_CHECK, RUNNER_INVOCATION]));
+    const request = channelRequest(server.execs[1]!);
+    expect(request.argv?.[2]).toBe(value);
+
+    const failed = await exec(server.profile, ["/bin/sh", "-c", "exit 3"]);
+    expect(failed.exitCode).toBe(3);
+  } finally {
+    server.close();
+  }
+});
+
+it("streams a local producer through the runner", async ({ expect }) => {
+  const server = await commandServer();
+  try {
     const streamed = await pipeIntoSsh(
-      profile,
+      server.profile,
       {
         argv: [process.execPath, "-e", "process.stdout.write('a\\r\\nb\\n')"],
         stripNewlines: true,
@@ -317,7 +404,7 @@ it("encodes remote argv literally and fails when a producer fails", async ({
     expect(streamed.stdout).toBe("ab");
     await expect(
       pipeIntoSsh(
-        profile,
+        server.profile,
         { argv: [process.execPath, "-e", "process.exit(7)"] },
         ["cat"],
       ),
@@ -327,8 +414,65 @@ it("encodes remote argv literally and fails when a producer fails", async ({
   }
 });
 
+describe("runner bootstrap", () => {
+  it("installs the runner when the digest does not match", async ({
+    expect,
+  }) => {
+    const server = await commandServer();
+    try {
+      const directory = mkdtempSync(join(tmpdir(), "lab-runner-"));
+      const target = join(directory, "runner.py");
+      const staging = `/tmp/.offswamp-runner.${runnerSha256().slice(0, 8)}`;
+      const result = await exec({ ...server.profile, runnerPath: target }, [
+        "printf",
+        "%s",
+        "ok",
+      ]);
+      expect(result.stdout).toBe("ok");
+      expect(readFileSync(target, "utf8")).toBe(readFileSync(RUNNER, "utf8"));
+      expect(statSync(target).mode & 0o777).toBe(0o755);
+      expect(existsSync(staging)).toBe(false);
+      expect(server.execs.map((recorded) => recorded.command)).toEqual([
+        `sha256sum -- '${target}'`,
+        `install -d -m 0755 -- '${directory}'`,
+        `install -m 0755 -- '${staging}' '${target}'`,
+        `rm -f -- '${staging}'`,
+        `sha256sum -- '${target}'`,
+        `python3 '${target}'`,
+      ]);
+
+      // The connection keeps the verification: the next command is a
+      // single runner invocation.
+      const second = await exec({ ...server.profile, runnerPath: target }, [
+        "true",
+      ]);
+      expect(second.exitCode).toBe(0);
+      expect(server.execs.at(-1)?.command).toBe(`python3 '${target}'`);
+    } finally {
+      server.close();
+    }
+  });
+
+  it("refuses to run a command when the runner does not converge", async ({
+    expect,
+  }) => {
+    const server = await commandServer({ recordOnly: true });
+    try {
+      const target = join(
+        mkdtempSync(join(tmpdir(), "lab-runner-")),
+        "runner.py",
+      );
+      await expect(
+        exec({ ...server.profile, runnerPath: target }, ["true"]),
+      ).rejects.toThrow(/did not converge/);
+    } finally {
+      server.close();
+    }
+  });
+});
+
 describe("writeFile", () => {
-  it("stages over SFTP and installs the file with its metadata", async ({
+  it("stages over SFTP and installs the file through the runner", async ({
     expect,
   }) => {
     const server = await commandServer();
@@ -339,16 +483,23 @@ describe("writeFile", () => {
       });
       expect(readFileSync(dest, "utf8")).toBe("managed content\n");
       expect(statSync(dest).mode & 0o7777).toBe(0o640);
-      expect(server.commands).toHaveLength(2);
-      const staging =
-        server.commands[1].match(/(\/tmp\/lab-upload-[0-9a-f]{8})/)?.[1] ?? "";
+      expect(server.execs).toHaveLength(3);
+      expect(server.execs[0]?.command).toBe(DIGEST_CHECK);
+      expect(server.execs[1]?.command).toBe(RUNNER_INVOCATION);
+      expect(server.execs[2]?.command).toBe(RUNNER_INVOCATION);
+      const install = channelRequest(server.execs[1]!);
+      const cleanup = channelRequest(server.execs[2]!);
+      const staging = install.argv?.[4] ?? "";
       expect(staging).toMatch(/^\/tmp\/lab-upload-[0-9a-f]{8}$/);
-      expect(server.commands[0]).toBe(
-        shlexInvocation(["install", "-m", "0640", "--", staging, dest]),
-      );
-      expect(server.commands[1]).toBe(
-        shlexInvocation(["rm", "-f", "--", staging]),
-      );
+      expect(install.argv).toEqual([
+        "install",
+        "-m",
+        "0640",
+        "--",
+        staging,
+        dest,
+      ]);
+      expect(cleanup.argv).toEqual(["rm", "-f", "--", staging]);
       expect(existsSync(staging)).toBe(false);
     } finally {
       server.close();
@@ -358,33 +509,40 @@ describe("writeFile", () => {
   it("carries a setgid mode, owner, and group into the install", async ({
     expect,
   }) => {
-    const server = await commandServer({ recordOnly: true });
+    // The digest check is answered so the bootstrap does not try to
+    // install; the install itself is recorded, not run, because the
+    // destination is a system path.
+    const server = await commandServer({
+      recordOnly: true,
+      respond: (command) =>
+        command.startsWith("sha256sum -- ")
+          ? `${runnerSha256()}  runner\n`
+          : undefined,
+    });
     try {
       await writeFile(server.profile, "/etc/lab-test.conf", "content\n", {
         mode: "2755",
         owner: "0",
         group: "0",
       });
-      const staging =
-        server.commands[1].match(/(\/tmp\/lab-upload-[0-9a-f]{8})/)?.[1] ?? "";
+      const install = channelRequest(server.execs[1]!);
+      const cleanup = channelRequest(server.execs[2]!);
+      const staging = install.argv?.[8] ?? "";
       expect(staging).toMatch(/^\/tmp\/lab-upload-[0-9a-f]{8}$/);
-      expect(server.commands[0]).toBe(
-        shlexInvocation([
-          "install",
-          "-m",
-          "2755",
-          "-o",
-          "0",
-          "-g",
-          "0",
-          "--",
-          staging,
-          "/etc/lab-test.conf",
-        ]),
-      );
-      expect(server.staged.get(staging ?? "")?.toString("utf8")).toBe(
-        "content\n",
-      );
+      expect(install.argv).toEqual([
+        "install",
+        "-m",
+        "2755",
+        "-o",
+        "0",
+        "-g",
+        "0",
+        "--",
+        staging,
+        "/etc/lab-test.conf",
+      ]);
+      expect(cleanup.argv).toEqual(["rm", "-f", "--", staging]);
+      expect(server.staged.get(staging)?.toString("utf8")).toBe("content\n");
     } finally {
       server.close();
     }

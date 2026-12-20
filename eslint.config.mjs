@@ -14,7 +14,6 @@ export default defineConfig([
       "dist",
       // Swamp-era deno code is out of scope for the node project.
       "extensions/**",
-      "packages/**",
       "workflows/**",
       "docker/**",
       "vaults/**",

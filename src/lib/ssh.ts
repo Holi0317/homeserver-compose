@@ -8,6 +8,18 @@ import {
   type ConnectConfig,
   type SFTPWrapper,
 } from "ssh2";
+import {
+  buildRunnerRequest,
+  digestFromShaOutput,
+  parseRunnerTrailer,
+  RUNNER_VERSION,
+  runnerBytes,
+  runnerDigestCheck,
+  runnerInstallCommands,
+  runnerInvocation,
+  runnerSha256,
+  runnerStagingPath,
+} from "./runner.ts";
 
 /**
  * Transport primitives beneath every resource kind. Remote operations share
@@ -45,6 +57,13 @@ export const SshProfileSchema = z.strictObject({
    * no command asks for more or for less.
    */
   sudo: z.boolean().default(false),
+  /**
+   * Absolute path of the runner on the target.
+   *
+   * Defaults per privilege: `/usr/local/lib/offswamp/runner.py` (root-owned)
+   * on a privileged profile, `~/.local/lib/offswamp/runner.py` otherwise.
+   */
+  runnerPath: z.string().min(1).optional(),
 });
 
 export type SshProfile = z.infer<typeof SshProfileSchema>;
@@ -55,10 +74,6 @@ export interface SshRunOptions {
   timeoutSec?: number;
   /** Shell the command runs in. */
   shell?: ShellSpec;
-}
-
-function shlexQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 export type RemoteCommand = string[] | { script: string };
@@ -98,9 +113,7 @@ export interface RemoteRunResult {
 }
 
 export interface ShellSpec {
-  /** POSIX shell executable invoked with `-c`; defaults to pinned `/bin/sh`. */
-  binary?: string;
-  /** Environment variables set for the command. */
+  /** Environment variables set for the command, in the child process. */
   env?: Readonly<Record<string, string>>;
   /** Working directory for the command. */
   cwd?: string;
@@ -147,6 +160,10 @@ interface PooledConnection {
   client: Client;
   dead: boolean;
   ready: Promise<void>;
+  /** Digest of the runner bytes this connection already verified. */
+  runnerDigest?: string;
+  /** Latest runner install attempt, settled either way. */
+  runnerInstall?: Promise<void>;
 }
 
 /** Pooled connections, one per target, keyed by user, host and port. */
@@ -258,18 +275,31 @@ function asBuffer(data: Buffer | string): Buffer {
   return Buffer.isBuffer(data) ? data : Buffer.from(data);
 }
 
+/** One channel run: a constant command plus its stdin and output policy. */
+interface ChannelRun {
+  /** Constant command string sent to the channel. */
+  command: string;
+  /** Wall-clock limit of the run, in seconds. */
+  timeoutSec: number;
+  /** Output limit of stdout, stderr and any local producer error output. */
+  maxBuffer: number;
+  /** Local argv producer or literal stdin piped into the channel. */
+  localPrefix?: LocalProducer;
+  /** Runner request bytes written before any stdin payload. */
+  requestPrefix?: Buffer;
+  /** Nonce of the runner result trailer on stderr. */
+  nonce?: string;
+}
+
 function executeOnConnection(
   connection: PooledConnection,
-  command: string,
-  timeoutSec: number,
-  maxBuffer: number,
-  localPrefix?: LocalProducer,
+  run: ChannelRun,
 ): Promise<RemoteRunResult> {
   const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
-  run().then(resolve, reject);
+  runChannel().then(resolve, reject);
   return promise;
 
-  async function run(): Promise<RemoteRunResult> {
+  async function runChannel(): Promise<RemoteRunResult> {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     const localStderr: Buffer[] = [];
@@ -305,26 +335,26 @@ function executeOnConnection(
       if (settled) return;
       const chunk = asBuffer(data);
       outputBytes += chunk.length;
-      if (outputBytes > maxBuffer) {
-        fail(new Error(`SSH output exceeded ${maxBuffer} bytes`));
+      if (outputBytes > run.maxBuffer) {
+        fail(new Error(`SSH output exceeded ${run.maxBuffer} bytes`));
         return;
       }
       target.push(chunk);
     };
 
-    if (timeoutSec > 0) {
+    if (run.timeoutSec > 0) {
       timer = setTimeout(() => {
         complete(() => {
           producer?.kill("SIGTERM");
           channel?.close();
           resolve({ ...result(), exitCode: null });
         });
-      }, timeoutSec * 1000);
+      }, run.timeoutSec * 1000);
     }
 
     try {
       const openedChannel = Promise.withResolvers<ClientChannel>();
-      connection.client.exec(command, (error, opened) => {
+      connection.client.exec(run.command, (error, opened) => {
         if (error !== undefined) openedChannel.reject(error);
         else openedChannel.resolve(opened);
       });
@@ -341,7 +371,7 @@ function executeOnConnection(
       ch.on("error", (error: Error) => {
         const code = (error as NodeJS.ErrnoException).code;
         if (
-          localPrefix !== undefined &&
+          run.localPrefix !== undefined &&
           (code === "EPIPE" || code === "ERR_STREAM_DESTROYED")
         ) {
           return;
@@ -354,12 +384,13 @@ function executeOnConnection(
       });
 
       let producerDone: Promise<void> | undefined;
-      if (localPrefix === undefined) {
+      if (run.requestPrefix !== undefined) ch.write(run.requestPrefix);
+      if (run.localPrefix === undefined) {
         ch.end();
-      } else if ("text" in localPrefix) {
-        ch.end(localPrefix.text);
+      } else if ("text" in run.localPrefix) {
+        ch.end(run.localPrefix.text);
       } else {
-        const [binary, ...args] = localPrefix.argv;
+        const [binary, ...args] = run.localPrefix.argv;
         const child = spawn(binary, args, {
           stdio: ["ignore", "pipe", "pipe"],
         });
@@ -383,7 +414,7 @@ function executeOnConnection(
         producerDone = producerClosed.promise;
         const source = child.stdout;
         if (source !== null) {
-          const filter = localPrefix.stripNewlines
+          const filter = run.localPrefix.stripNewlines
             ? new Transform({
                 transform(chunk: Buffer, _encoding, callback) {
                   callback(
@@ -443,79 +474,144 @@ function executeOnConnection(
       if (connection.dead) {
         throw new Error("SSH connection closed before the command completed");
       }
-      return result();
+      if (run.nonce === undefined) return result();
+      // The trailer, not the channel exit status, is the runner's answer.
+      return runnerChannelResult(run.nonce, stdout, localStderr, stderr);
     } finally {
       clearTimeout(timer);
     }
   }
 }
-
-function shellInvocation(
-  command: RemoteCommand,
-  shell: ShellSpec = {},
-): string {
-  const binary = shell.binary ?? "/bin/sh";
-  if (binary.length === 0) {
-    throw new TypeError("Shell binary must not be empty");
-  }
-
-  const environment = Object.entries(shell.env ?? {}).sort(([left], [right]) =>
-    left < right ? -1 : left > right ? 1 : 0,
-  );
-  for (const [name] of environment) {
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
-      throw new TypeError(`Invalid shell environment variable name: ${name}`);
-    }
-  }
-
-  const setup: string[] = [];
-  if (shell.cwd !== undefined) setup.push(`cd -- ${shlexQuote(shell.cwd)}`);
-  if (environment.length > 0) {
-    setup.push(
-      `export ${environment
-        .map(([name, value]) => `${name}=${shlexQuote(value)}`)
-        .join(" ")}`,
+/**
+ * Map one runner invocation to its result document.
+ *
+ * The trailer is located by nonce and stripped from the reported stderr;
+ * child output in front of it stays intact.
+ */
+function runnerChannelResult(
+  nonce: string,
+  stdout: Buffer[],
+  localStderr: Buffer[],
+  stderr: Buffer[],
+): RemoteRunResult {
+  const remoteStderr = Buffer.concat(stderr);
+  const outcome = parseRunnerTrailer(remoteStderr, nonce);
+  if (outcome === null) {
+    throw new Error(
+      "the remote runner did not report a result; it may be missing or " +
+        `outdated on the target. stderr: ${remoteStderr.toString("utf8").slice(-500)}`,
     );
   }
-  if (shell.umask !== undefined) {
-    if (
-      !/^[0-7]{1,4}$/.test(shell.umask) ||
-      Number.parseInt(shell.umask, 8) > 0o777
-    ) {
-      throw new TypeError(
-        "Shell umask must be an octal value from 0 through 0777",
-      );
-    }
-    setup.push(`umask ${shell.umask}`);
+  const { result, stderr: childStderr } = outcome;
+  if (result.v !== RUNNER_VERSION) {
+    throw new Error(
+      `remote runner protocol mismatch: target reports v${result.v}, ` +
+        `controller expects v${RUNNER_VERSION}. Reinstall the runner.`,
+    );
   }
+  if (result.error !== undefined) {
+    throw new Error(`the remote runner rejected the request: ${result.error}`);
+  }
+  return {
+    stdout: Buffer.concat(stdout).toString("utf8"),
+    stderr: Buffer.concat([...localStderr, childStderr]).toString("utf8"),
+    exitCode: result.exitCode,
+  };
+}
 
-  const body = Array.isArray(command)
-    ? `exec ${command.map(shlexQuote).join(" ")}`
-    : command.script;
-  const script = [...setup, body].join(" && ");
-  return `${shlexQuote(binary)} -c ${shlexQuote(script)}`;
+/** Run one constant bootstrap command on a live connection. */
+function rawExec(
+  connection: PooledConnection,
+  command: string,
+  timeoutSec: number,
+): Promise<RemoteRunResult> {
+  return executeOnConnection(connection, {
+    command,
+    timeoutSec,
+    maxBuffer: 1024 * 1024,
+  });
 }
 
 /**
- * Wrap the invocation in the privilege of the profile.
+ * Ensure the installed runner matches this repository's runner bytes.
  *
- * The profile is the only source of privilege: the command runs as the user
- * of the connection, or through `sudo -n` when the profile is privileged.
+ * The digest check runs with the profile's privilege, so a privileged
+ * profile verifies a root-owned runner as root. A mismatch reinstalls the
+ * runner before the next command; installs are serialized per connection.
  */
-function privilegedInvocation(profile: SshProfile, invocation: string): string {
-  return profile.sudo ? `sudo -n ${invocation}` : invocation;
+async function ensureRunner(
+  connection: PooledConnection,
+  profile: SshProfile,
+): Promise<void> {
+  const digest = runnerSha256();
+  if (connection.runnerDigest === digest) return;
+  const verify = await rawExec(connection, runnerDigestCheck(profile), 60);
+  if (verify.exitCode === 0 && digestFromShaOutput(verify.stdout) === digest) {
+    connection.runnerDigest = digest;
+    return;
+  }
+  const attempt = (connection.runnerInstall ?? Promise.resolve()).then(() =>
+    installRunner(connection, profile, digest),
+  );
+  connection.runnerInstall = attempt.then(
+    () => undefined,
+    () => undefined,
+  );
+  await attempt;
+  connection.runnerDigest = digest;
 }
 
-/** Run one command on the target through an explicit shell; sudo wraps the shell process. */
+/** Stage the runner bytes over SFTP and install them into place. */
+async function installRunner(
+  connection: PooledConnection,
+  profile: SshProfile,
+  digest: string,
+): Promise<void> {
+  const staging = runnerStagingPath(digest);
+  await writeSftpOnce(connection, staging, runnerBytes(), 60);
+  for (const command of runnerInstallCommands(profile, staging)) {
+    const result = await rawExec(connection, command, 60);
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `runner bootstrap failed on ${poolKey(profile)}: ${command} exited ` +
+          `${result.exitCode}: ${result.stderr.trim()}`,
+      );
+    }
+  }
+  const verify = await rawExec(connection, runnerDigestCheck(profile), 60);
+  if (verify.exitCode !== 0 || digestFromShaOutput(verify.stdout) !== digest) {
+    throw new Error(
+      `the runner install on ${poolKey(profile)} did not converge; ` +
+        `expected sha256 ${digest}`,
+    );
+  }
+}
+
+/**
+ * Run one command on the target through the installed runner: argv mode
+ * executes the program directly, and the profile's privilege wraps the
+ * runner process.
+ */
 export async function exec(
   profile: SshProfile,
   command: RemoteCommand,
   { timeoutSec = 300, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
-  const target = privilegedInvocation(profile, shellInvocation(command, shell));
-  return withConnection(profile, (connection) =>
-    executeOnConnection(connection, target, timeoutSec, 16 * 1024 * 1024),
-  );
+  return withConnection(profile, async (connection) => {
+    await ensureRunner(connection, profile);
+    const { nonce, payload } = buildRunnerRequest(
+      command,
+      shell ?? {},
+      timeoutSec,
+    );
+    return executeOnConnection(connection, {
+      command: runnerInvocation(profile),
+      timeoutSec,
+      maxBuffer: 16 * 1024 * 1024,
+      requestPrefix: payload,
+      nonce,
+    });
+  });
 }
 
 /** Run one shell command locally on the laptop (op CLI, pipes into ssh). */
@@ -549,26 +645,29 @@ export async function checkedExecLocal(
   return result;
 }
 
-/** Run a local shell prefix and pipe its stdout through a remote ShellSpec. */
+/** Run a local shell prefix and stream its stdout into a remote command. */
 export async function pipeIntoSsh(
   profile: SshProfile,
   localPrefix: LocalProducer,
   remoteCommand: RemoteCommand,
   { timeoutSec = 120, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
-  const target = privilegedInvocation(
-    profile,
-    shellInvocation(remoteCommand, shell),
-  );
-  return withConnection(profile, (connection) =>
-    executeOnConnection(
-      connection,
-      target,
+  return withConnection(profile, async (connection) => {
+    await ensureRunner(connection, profile);
+    const { nonce, payload } = buildRunnerRequest(
+      remoteCommand,
+      shell ?? {},
       timeoutSec,
-      1024 * 1024,
+    );
+    return executeOnConnection(connection, {
+      command: runnerInvocation(profile),
+      timeoutSec,
+      maxBuffer: 1024 * 1024,
       localPrefix,
-    ),
-  );
+      requestPrefix: payload,
+      nonce,
+    });
+  });
 }
 
 function writeSftpOnce(
