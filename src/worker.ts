@@ -3,6 +3,7 @@ import { appCaddy } from "./app/caddy/workflow.ts";
 import { appGrafana } from "./app/grafana/workflow.ts";
 import { appHttpbin } from "./app/httpbin/workflow.ts";
 import { appVictoriaMetrics } from "./app/victoriametrics/workflow.ts";
+import { appVictoriaLogs } from "./app/victorialogs/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
 import { file } from "./resource/file.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
@@ -37,6 +38,7 @@ void restate.serve({
     appHttpbin,
     appGrafana,
     appVictoriaMetrics,
+    appVictoriaLogs,
   ],
   port: 9080,
 });
