@@ -6,6 +6,7 @@ uv = "latest"
 node = "lts"
 pnpm = "latest"
 pitchfork = "latest"
+hk = "latest"
 
 [settings]
 lockfile = true

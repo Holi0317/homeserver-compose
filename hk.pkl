@@ -1,0 +1,32 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+import "hk:/Config.pkl"
+
+// The `hk:` module scheme needs hk >= 2.14.0; mise.lock pins 2.18.0.
+min_hk_version = "2.14.0"
+
+steps {
+  ["eslint"] = (Builtins.eslint) {
+    glob = List("**/*.ts", "**/*.mjs")
+    exclude = List("extensions/**", "packages/**")
+    prefix = List("pnpm", "exec")
+  }
+  ["prettier"] = (Builtins.prettier) {
+    prefix = List("pnpm", "exec")
+  }
+  ["tsc"] = (Builtins.tsc) {
+    prefix = "pnpm exec"
+  }
+  ["vitest"] {
+    glob = List("**/*.ts")
+    prefix = List("pnpm", "exec")
+    check = new Config.CommandSpec {
+      command = new Config.Command { argv = List("vitest", "run") }
+      effect = "read"
+    }
+  }
+  // Keep mise.toml in canonical mise formatting.
+  ["mise"] = Builtins.mise
+  // Cheap guard against leftover merge conflict markers.
+  ["merge-conflict"] = Builtins.check_merge_conflict
+}

@@ -25,6 +25,10 @@ Stack and decisions (POC = `lab-vwd.1`):
   pnpm dependency** (`@restatedev/restate` CLI + `@restatedev/restate-server`
   server), not managed by mise: mise kept mis-selecting the
   `restatectl` asset for this release.
+- **hk** runs the pre-commit gate (`hk.pkl`): eslint, prettier, tsc, vitest, and
+  `mise fmt` over the node project. The JavaScript tools run through
+  `pnpm exec`, so nothing from `node_modules/.bin` has to be on `PATH`. Run the
+  same checks by hand with `hk check --all`, or `mise run check`.
 - **pitchfork** runs the daemons (`pitchfork.toml`):
   - `restate`: `restate-server --base-dir .restate`
   - `worker`: `tsx watch src/worker.ts`, HTTP/2 (h2c) service endpoint on 9080
