@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { Transform } from "node:stream";
+import { pipeline, Transform } from "node:stream";
 import * as z from "zod";
 import {
   Client,
@@ -266,40 +266,40 @@ function executeOnConnection(
   localPrefix?: LocalProducer,
 ): Promise<RemoteRunResult> {
   const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
-  const run = (): void => {
+  run().then(resolve, reject);
+  return promise;
+
+  async function run(): Promise<RemoteRunResult> {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
     const localStderr: Buffer[] = [];
     let outputBytes = 0;
-    let channel: ClientChannel | undefined;
-    let producer: ChildProcess | undefined;
-    let channelClosed = false;
-    let producerClosed = localPrefix === undefined;
     let exitCode: number | null = null;
-    let settled = false;
+    let producer: ChildProcess | undefined;
+    let channel: ClientChannel | undefined;
     let timer: NodeJS.Timeout | undefined;
+    let settled = false;
 
-    const result = (code: number | null): RemoteRunResult => ({
+    const result = (): RemoteRunResult => ({
       stdout: Buffer.concat(stdout).toString("utf8"),
       stderr: Buffer.concat([...localStderr, ...stderr]).toString("utf8"),
-      exitCode: code,
+      exitCode,
     });
 
-    const finish = (value: RemoteRunResult): void => {
+    /** The first outcome settles the run; later ones are no-ops. */
+    const complete = (outcome: () => void): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(value);
+      outcome();
     };
 
-    const fail = (error: Error): void => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      producer?.kill("SIGTERM");
-      channel?.close();
-      reject(error);
-    };
+    const fail = (error: Error): void =>
+      complete(() => {
+        producer?.kill("SIGTERM");
+        channel?.close();
+        reject(error);
+      });
 
     const append = (target: Buffer[], data: Buffer | string): void => {
       if (settled) return;
@@ -312,40 +312,33 @@ function executeOnConnection(
       target.push(chunk);
     };
 
-    const maybeFinish = (): void => {
-      if (settled || !channelClosed || !producerClosed) return;
-      if (connection.dead) {
-        fail(new Error("SSH connection closed before the command completed"));
-        return;
-      }
-      finish(result(exitCode));
-    };
-
     if (timeoutSec > 0) {
       timer = setTimeout(() => {
-        if (settled) return;
-        producer?.kill("SIGTERM");
-        channel?.close();
-        finish(result(null));
+        complete(() => {
+          producer?.kill("SIGTERM");
+          channel?.close();
+          resolve({ ...result(), exitCode: null });
+        });
       }, timeoutSec * 1000);
     }
 
-    connection.client.exec(command, (error, openedChannel) => {
+    try {
+      const openedChannel = Promise.withResolvers<ClientChannel>();
+      connection.client.exec(command, (error, opened) => {
+        if (error !== undefined) openedChannel.reject(error);
+        else openedChannel.resolve(opened);
+      });
+      channel = await openedChannel.promise;
+      const ch = channel;
       if (settled) {
-        openedChannel?.close();
-        return;
-      }
-      if (error !== undefined) {
-        fail(error);
-        return;
+        // A timeout settled the run while the channel was opening.
+        ch.close();
+        return result();
       }
 
-      channel = openedChannel;
-      channel.on("data", (data: Buffer | string) => append(stdout, data));
-      channel.stderr.on("data", (data: Buffer | string) =>
-        append(stderr, data),
-      );
-      channel.on("error", (error: Error) => {
+      ch.on("data", (data: Buffer | string) => append(stdout, data));
+      ch.stderr.on("data", (data: Buffer | string) => append(stderr, data));
+      ch.on("error", (error: Error) => {
         const code = (error as NodeJS.ErrnoException).code;
         if (
           localPrefix !== undefined &&
@@ -355,72 +348,96 @@ function executeOnConnection(
         }
         fail(error);
       });
-      channel.stderr.on("error", fail);
-      channel.on("exit" as string, (code: number | null, signal?: string) => {
+      ch.stderr.on("error", fail);
+      ch.on("exit" as string, (code: number | null, signal?: string) => {
         exitCode = signal === undefined ? code : null;
       });
-      channel.once("close", () => {
-        channelClosed = true;
+
+      let producerDone: Promise<void> | undefined;
+      if (localPrefix === undefined) {
+        ch.end();
+      } else if ("text" in localPrefix) {
+        ch.end(localPrefix.text);
+      } else {
+        const [binary, ...args] = localPrefix.argv;
+        const child = spawn(binary, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        producer = child;
+        child.once("error", fail);
+        child.stderr?.on("data", (data: Buffer | string) =>
+          append(localStderr, data),
+        );
+        child.stderr?.on("error", fail);
+        const producerClosed = Promise.withResolvers<void>();
+        child.once("close", (code, signal) => {
+          if (code !== 0 || signal !== null) {
+            fail(
+              new Error(
+                `Local producer failed (exit ${code}, signal ${signal})`,
+              ),
+            );
+          }
+          producerClosed.resolve();
+        });
+        producerDone = producerClosed.promise;
+        const source = child.stdout;
+        if (source !== null) {
+          const filter = localPrefix.stripNewlines
+            ? new Transform({
+                transform(chunk: Buffer, _encoding, callback) {
+                  callback(
+                    null,
+                    Buffer.from(
+                      chunk.filter((byte) => byte !== 10 && byte !== 13),
+                    ),
+                  );
+                },
+              })
+            : undefined;
+          pipeline(
+            filter === undefined ? source : source.pipe(filter),
+            ch,
+            (error) => {
+              // A closed channel stops the pipe; the producer's close event
+              // reports that case as a failure.
+              if (error === null || error === undefined) return;
+              const code = (error as NodeJS.ErrnoException).code;
+              if (
+                code === "ERR_STREAM_PREMATURE_CLOSE" ||
+                code === "EPIPE" ||
+                code === "ERR_STREAM_DESTROYED"
+              ) {
+                return;
+              }
+              fail(error);
+            },
+          );
+        }
+      }
+
+      const closed = Promise.withResolvers<void>();
+      ch.once("close", () => {
+        // The remote side is gone. Stop a producer that is still writing;
+        // its close handler reports the failure.
         if (
           producer !== undefined &&
-          !producerClosed &&
           producer.exitCode === null &&
           producer.signalCode === null
         ) {
           producer.kill("SIGTERM");
         }
-        maybeFinish();
+        closed.resolve();
       });
-
-      if (localPrefix !== undefined) {
-        if ("text" in localPrefix) {
-          channel.end(localPrefix.text);
-          producerClosed = true;
-        } else {
-          const [binary, ...args] = localPrefix.argv;
-          producer = spawn(binary, args, { stdio: ["ignore", "pipe", "pipe"] });
-          producer.once("error", fail);
-          producer.once("close", (code, signal) => {
-            producerClosed = true;
-            if (code !== 0 || signal !== null) {
-              fail(
-                new Error(
-                  `Local producer failed (exit ${code}, signal ${signal})`,
-                ),
-              );
-              return;
-            }
-            maybeFinish();
-          });
-          producer.stdout?.on("error", fail);
-          producer.stderr?.on("data", (data: Buffer | string) =>
-            append(localStderr, data),
-          );
-          producer.stderr?.on("error", fail);
-          if (localPrefix.stripNewlines) {
-            const filter = new Transform({
-              transform(chunk: Buffer, _encoding, callback) {
-                callback(
-                  null,
-                  Buffer.from(
-                    chunk.filter((byte) => byte !== 10 && byte !== 13),
-                  ),
-                );
-              },
-            });
-            filter.on("error", fail);
-            producer.stdout?.pipe(filter).pipe(channel);
-          } else {
-            producer.stdout?.pipe(channel);
-          }
-        }
-      } else {
-        channel.end();
+      await Promise.all([closed.promise, producerDone ?? Promise.resolve()]);
+      if (connection.dead) {
+        throw new Error("SSH connection closed before the command completed");
       }
-    });
-  };
-  run();
-  return promise;
+      return result();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
 }
 
 function shellInvocation(
