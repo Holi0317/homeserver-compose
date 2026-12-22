@@ -7,6 +7,7 @@ import { appPostgres } from "./app/postgres/workflow.ts";
 import { appValkey } from "./app/valkey/workflow.ts";
 import { appVictoriaMetrics } from "./app/victoriametrics/workflow.ts";
 import { appVictoriaLogs } from "./app/victorialogs/workflow.ts";
+import { appNextcloud } from "./app/nextcloud/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
 import { file } from "./resource/file.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
@@ -47,6 +48,7 @@ void restate.serve({
     appPostgres,
     appValkey,
     appJellyfin,
+    appNextcloud,
   ],
   port: 9080,
 });
