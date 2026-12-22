@@ -1,8 +1,10 @@
 import * as restate from "@restatedev/restate-sdk";
 import { appCaddy } from "./app/caddy/workflow.ts";
+import { appJellyfin } from "./app/jellyfin/workflow.ts";
 import { appGrafana } from "./app/grafana/workflow.ts";
 import { appHttpbin } from "./app/httpbin/workflow.ts";
 import { appPostgres } from "./app/postgres/workflow.ts";
+import { appValkey } from "./app/valkey/workflow.ts";
 import { appVictoriaMetrics } from "./app/victoriametrics/workflow.ts";
 import { appVictoriaLogs } from "./app/victorialogs/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
@@ -10,6 +12,7 @@ import { file } from "./resource/file.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
 import { postgresDatabase } from "./resource/postgres/database.ts";
 import { postgresRole } from "./resource/postgres/role.ts";
+import { valkeyUser } from "./resource/valkey/user.ts";
 import { ssh } from "./resource/ssh.ts";
 import { systemdUnit } from "./resource/systemd/unit.ts";
 import { zitadelGrant } from "./resource/zitadel/grant.ts";
@@ -31,6 +34,7 @@ void restate.serve({
     ssh,
     postgresRole,
     postgresDatabase,
+    valkeyUser,
     zitadelProject,
     zitadelRole,
     zitadelOidcApp,
@@ -41,6 +45,8 @@ void restate.serve({
     appVictoriaMetrics,
     appVictoriaLogs,
     appPostgres,
+    appValkey,
+    appJellyfin,
   ],
   port: 9080,
 });

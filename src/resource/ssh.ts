@@ -77,7 +77,7 @@ export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
 export const SshPipeArgsSchema = SshExecArgsSchema.extend({
-  /** Local argv producer or literal stdin. */
+  /** Local argv producer or literal stdin, optionally secret-bearing. */
   localPrefix: z.union([
     z.strictObject({
       argv: z
@@ -86,7 +86,13 @@ export const SshPipeArgsSchema = SshExecArgsSchema.extend({
         .refine((argv) => argv[0].length > 0),
       stripNewlines: z.boolean().optional(),
     }),
-    z.strictObject({ text: z.string() }),
+    z.strictObject({
+      text: z.string(),
+      /** 1Password references for {{secret:name}} placeholders in text. */
+      secretReferences: z
+        .record(z.string().min(1), z.string().min(1))
+        .optional(),
+    }),
   ]),
 });
 
@@ -246,14 +252,23 @@ export function createSshModel(
         args: SshPipeArgsSchema,
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
           const profile = await resolveProfile(ctx, spec.profile);
-          const result = await ctx.run("pipe-exec", () =>
-            transport.pipe(
+          const result = await ctx.run("pipe-exec", async () => {
+            const prefix =
+              "argv" in args.localPrefix
+                ? args.localPrefix
+                : {
+                    text: await resolveSecretTemplate(
+                      args.localPrefix.text,
+                      args.localPrefix.secretReferences ?? {},
+                    ),
+                  };
+            return transport.pipe(
               profile,
-              args.localPrefix,
+              prefix,
               args.command,
               runOptions(args),
-            ),
-          );
+            );
+          });
           assertOk(
             Array.isArray(args.command) ? args.command[0] : "script",
             result,

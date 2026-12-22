@@ -169,7 +169,9 @@ export function observedOidcWire(oidc: Json): OidcWireConfig {
     appType:
       typeof oidc.appType === "string" ? oidc.appType : "OIDC_APP_TYPE_WEB",
     authMethodType:
-      typeof oidc.authMethodType === "string" ? oidc.authMethodType : undefined,
+      typeof oidc.authMethodType === "string"
+        ? oidc.authMethodType
+        : "OIDC_AUTH_METHOD_TYPE_BASIC",
     accessTokenType:
       typeof oidc.accessTokenType === "string"
         ? oidc.accessTokenType
