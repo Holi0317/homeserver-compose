@@ -103,18 +103,18 @@ export function unitFilePath(unitPath: string): string {
 /**
  * Quadlet/systemd generated service mapping (proven live against athena):
  * NAME.network/.build -> NAME-network.service; NAME.container -> NAME.service;
- * plain NAME.service stays itself.
+ * plain unit files (NAME.service, NAME.mount, NAME.timer) are their own
+ * systemctl unit, and a bare NAME means NAME.service.
  */
 export function serviceUnitFor(unitPath: string): string {
   const name = unitPath.split("/").pop() ?? unitPath;
   const dot = name.lastIndexOf(".");
+  if (dot === -1) return `${name}.service`;
   const stem = name.slice(0, dot).replaceAll(".", "-");
   const ext = name.slice(dot + 1);
-  if (ext === "service" || name === stem) {
-    return name.endsWith(".service") ? name : `${name}.service`;
-  }
   if (ext === "container" || ext === "image") return `${stem}.service`;
-  return `${stem}-${ext}.service`;
+  if (QUADLET_EXTENSIONS[ext] === true) return `${stem}-${ext}.service`;
+  return name;
 }
 
 /** Read the [Install] WantedBy targets used by Quadlet enablement links. */

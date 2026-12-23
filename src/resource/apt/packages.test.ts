@@ -1,0 +1,96 @@
+import { it } from "vitest";
+import type * as restate from "@restatedev/restate-sdk";
+import { modelRoutes } from "../../lib/model.ts";
+import { aptPackages, type AptPackagesSpec } from "./packages.ts";
+
+interface ScriptCall {
+  script: string;
+  env?: Record<string, string>;
+}
+
+function fakeContext(missing: string[]) {
+  const state = { missing: [...missing] };
+  const scripts: ScriptCall[] = [];
+  const ctx = {
+    key: "athena",
+    date: { now: async () => Date.UTC(2026, 11, 21) },
+    run: (_name: string, fn: () => unknown) => fn(),
+    get: async () => null,
+    set: () => undefined,
+    clear: () => undefined,
+    objectClient() {
+      return {
+        exec: async (input: {
+          command: { script: string };
+          shell?: { env?: Record<string, string> };
+        }) => {
+          scripts.push({
+            script: input.command.script,
+            env: input.shell?.env,
+          });
+          if (input.command.script.includes("apt-get install")) {
+            state.missing = [];
+          }
+          return {
+            host: "athena.example",
+            stdout: `${state.missing.join("\n")}\n`,
+            stderr: "",
+            exitCode: 0,
+          };
+        },
+      };
+    },
+  } as unknown as restate.ObjectContext;
+  return { ctx, scripts };
+}
+
+const routes = modelRoutes(aptPackages);
+
+const spec: AptPackagesSpec = {
+  ssh: "athena",
+  packages: ["podman", "cifs-utils"],
+};
+
+it("refresh reports the installed set as converged without apt commands", async ({
+  expect,
+}) => {
+  const { ctx, scripts } = fakeContext([]);
+
+  const result = await routes.object.refresh(ctx, { spec });
+
+  expect(result).toEqual({ converged: true, observed: { missing: [] } });
+  expect(scripts).toHaveLength(1);
+  expect(scripts[0].script).toContain("dpkg-query -W -f='${Status}'");
+  expect(scripts[0].script).not.toContain("podman");
+  expect(scripts[0].env).toEqual({ PACKAGES: "podman cifs-utils" });
+});
+
+it("apply installs only the missing packages and journals their names", async ({
+  expect,
+}) => {
+  const { ctx, scripts } = fakeContext(["cifs-utils"]);
+
+  const result = await routes.object.apply(ctx, { spec });
+
+  expect(result).toEqual({ changed: true, installed: ["cifs-utils"] });
+  // probe, install, and the post-apply refresh probe
+  expect(scripts).toHaveLength(3);
+  expect(scripts[1].script).toBe("apt-get install -y -- $PACKAGES");
+  expect(scripts[1].env).toEqual({
+    PACKAGES: "cifs-utils",
+    DEBIAN_FRONTEND: "noninteractive",
+  });
+});
+
+it("apply is a no-op when every package is installed", async ({ expect }) => {
+  const { ctx, scripts } = fakeContext([]);
+
+  const result = await routes.object.apply(ctx, { spec });
+
+  expect(result).toEqual({ changed: false, installed: [] });
+  // probe plus the post-apply refresh probe, never an apt command
+  expect(scripts).toHaveLength(2);
+  expect(scripts.every((call) => call.script.includes("dpkg-query"))).toBe(
+    true,
+  );
+});

@@ -75,6 +75,11 @@ it("unit names resolve to their real system source paths", ({ expect }) => {
   );
   expect(unitFilePath("/srv/example.container")).toBe("/srv/example.container");
   expect(serviceUnitFor("httpbin.container")).toBe("httpbin.service");
+  expect(serviceUnitFor("srv-persistent.mount")).toBe("srv-persistent.mount");
+  expect(serviceUnitFor("podman-image-prune.timer")).toBe(
+    "podman-image-prune.timer",
+  );
+  expect(serviceUnitFor("bare-name")).toBe("bare-name.service");
 });
 
 it("quadlet apply converges enablement and running state without content drift", async ({

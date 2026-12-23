@@ -8,6 +8,9 @@ import { appValkey } from "./app/valkey/workflow.ts";
 import { appVictoriaMetrics } from "./app/victoriametrics/workflow.ts";
 import { appVictoriaLogs } from "./app/victorialogs/workflow.ts";
 import { appNextcloud } from "./app/nextcloud/workflow.ts";
+import { machine } from "./app/machine/workflow.ts";
+import { machineBootstrap } from "./app/machine/bootstrap.ts";
+import { machineStorage } from "./app/machine/storage.ts";
 import { appZitadel } from "./app/zitadel/workflow.ts";
 import { caddyConfig } from "./resource/caddy/config.ts";
 import { file } from "./resource/file.ts";
@@ -16,6 +19,9 @@ import { postgresDatabase } from "./resource/postgres/database.ts";
 import { postgresRole } from "./resource/postgres/role.ts";
 import { valkeyUser } from "./resource/valkey/user.ts";
 import { ssh } from "./resource/ssh.ts";
+import { aptPackages } from "./resource/apt/packages.ts";
+import { aptRepository } from "./resource/apt/repository.ts";
+import { terminfo } from "./resource/terminfo.ts";
 import { systemdUnit } from "./resource/systemd/unit.ts";
 import { zitadelGrant } from "./resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "./resource/zitadel/oidc-app.ts";
@@ -41,6 +47,9 @@ void restate.serve({
     zitadelRole,
     zitadelOidcApp,
     zitadelGrant,
+    aptPackages,
+    aptRepository,
+    terminfo,
     appCaddy,
     appHttpbin,
     appGrafana,
@@ -51,6 +60,9 @@ void restate.serve({
     appJellyfin,
     appNextcloud,
     appZitadel,
+    machineBootstrap,
+    machineStorage,
+    machine,
   ],
   port: 9080,
 });
