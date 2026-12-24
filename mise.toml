@@ -1,6 +1,4 @@
 [tools]
-deno = "latest"
-uv = "latest"
 "github:gastownhall/beads" = "latest"
 node = "lts"
 pnpm = "latest"
@@ -9,3 +7,4 @@ hk = "latest"
 
 [settings]
 lockfile = true
+skills.auto_sync = false
