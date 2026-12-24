@@ -108,6 +108,9 @@ pnpm lab model File /etc/example.conf status
 pnpm lab workflow AppCaddy caddy-deploy-20261016 --input '{"restartContainer":false}'
 pnpm lab runs
 pnpm lab status <invocation-id>
+pnpm lab kill <invocation-id>
+pnpm lab purge <invocation-id>
+pnpm lab state wipe File /etc/systemd/system/httpbin.container
 ```
 
 Workflow `run` handlers are submitted asynchronously by default and return an
@@ -116,6 +119,12 @@ Model `refresh` handlers do not mutate the remote resource, but they update the
 persistent snapshot; `status` only reads its last observation. The CLI does not
 generate an apply plan. Set `LAB_INGRESS_URL` and `LAB_ADMIN_URL` to override
 the local Restate endpoints.
+
+Dev-cycle reset without wiping `.restate`: `kill` force-finalizes a corrupted
+or zombie invocation (completed-with-failure), `purge` then clears its journal,
+and `state wipe` resets a single virtual-object instance's KV state while
+retaining its metadata. A workflow id is single-use, so prefer bumping the
+run id in the workflow key over killing healthy runs.
 
 List every resource that has a snapshot through Restate introspection:
 

@@ -1,5 +1,5 @@
 import { it } from "vitest";
-import { runLabCli } from "./cli.ts";
+import { runLabCli } from "./index.ts";
 
 interface RecordedRequest {
   input: Parameters<typeof fetch>[0];
@@ -82,6 +82,45 @@ it("workflow runs are sent asynchronously unless --wait is requested", async ({
   });
 });
 
+it("workflow --wait calls request/response and honors an explicit handler", async ({
+  expect,
+}) => {
+  const requests: RecordedRequest[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    requests.push({ input, init });
+    return new Response('"ok"', { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(
+    ["workflow", "AppCaddy", "caddy-2026-10-16", "gate", "--wait"],
+    io.overrides,
+  );
+
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
+    "http://127.0.0.1:8080/restate/call/AppCaddy/caddy-2026-10-16/gate",
+  );
+});
+
+it("workflow --send and --wait are mutually exclusive", async ({ expect }) => {
+  let called = false;
+  const fetcher: typeof fetch = async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(
+    ["workflow", "AppCaddy", "caddy-2026-10-16", "--send", "--wait"],
+    io.overrides,
+  );
+
+  expect(code).toBe(1);
+  expect(called).toBe(false);
+  expect(io.stderr.join("")).toMatch(/mutually exclusive/);
+});
+
 it("runs safely quotes service filters and parses SQL rows", async ({
   expect,
 }) => {
@@ -151,6 +190,7 @@ it("status retrieves one invocation by its ID", async ({ expect }) => {
   expect(io.stdout.join("")).toMatch(/Status: suspended/);
   expect(io.stderr).toEqual([]);
 });
+
 it("invalid JSON input fails before contacting Restate", async ({ expect }) => {
   let called = false;
   const fetcher: typeof fetch = async () => {
@@ -167,4 +207,102 @@ it("invalid JSON input fails before contacting Restate", async ({ expect }) => {
   expect(code).toBe(1);
   expect(called).toBe(false);
   expect(io.stderr.join("")).toMatch(/--input is not valid JSON/);
+});
+
+it("unknown options are rejected before contacting Restate", async ({
+  expect,
+}) => {
+  let called = false;
+  const fetcher: typeof fetch = async () => {
+    called = true;
+    return new Response("{}", { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(["runs", "--bogus"], io.overrides);
+
+  expect(code).toBe(1);
+  expect(called).toBe(false);
+  expect(io.stderr.join("")).toMatch(/Unknown option/);
+});
+
+it("kill force-finalizes an invocation via the admin API", async ({
+  expect,
+}) => {
+  const requests: RecordedRequest[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    requests.push({ input, init });
+    return new Response("", { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(["kill", "inv_123"], io.overrides);
+
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
+    "http://127.0.0.1:9070/invocations/inv_123/kill",
+  );
+  expect(requests[0]?.init?.method).toBe("PATCH");
+  expect(requests[0]?.init?.body).toBeUndefined();
+  expect(io.stderr).toEqual([]);
+});
+
+it("purge clears the journal of a killed invocation", async ({ expect }) => {
+  const requests: RecordedRequest[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    requests.push({ input, init });
+    return new Response("", { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(["purge", "inv_123"], io.overrides);
+
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
+    "http://127.0.0.1:9070/invocations/inv_123/purge-journal",
+  );
+  expect(requests[0]?.init?.method).toBe("PATCH");
+  expect(io.stderr).toEqual([]);
+});
+
+it("state wipe posts a targeted per-instance state reset", async ({
+  expect,
+}) => {
+  const requests: RecordedRequest[] = [];
+  const fetcher: typeof fetch = async (input, init) => {
+    requests.push({ input, init });
+    return new Response("", { status: 200 });
+  };
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(
+    ["state", "wipe", "File", "/etc/systemd/system/httpbin.container"],
+    io.overrides,
+  );
+
+  expect(code).toBe(0);
+  expect(String(requests[0]?.input)).toBe(
+    "http://127.0.0.1:9070/services/File/state",
+  );
+  expect(requests[0]?.init?.method).toBe("POST");
+  expect(JSON.parse(String(requests[0]?.init?.body))).toEqual({
+    object_key: "/etc/systemd/system/httpbin.container",
+    new_state: {},
+  });
+  expect(io.stderr).toEqual([]);
+});
+
+it("admin API errors surface the operation and HTTP status", async ({
+  expect,
+}) => {
+  const fetcher: typeof fetch = async () =>
+    new Response('{"message":"invocation not found"}', { status: 404 });
+  const io = dependencies(fetcher);
+
+  const code = await runLabCli(["kill", "inv_missing"], io.overrides);
+
+  expect(code).toBe(1);
+  expect(io.stderr.join("")).toMatch(
+    /killing invocation 'inv_missing' failed: HTTP 404: invocation not found/,
+  );
 });
