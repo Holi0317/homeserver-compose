@@ -1,8 +1,0 @@
-{
-  "name": "@holi0317/systemd",
-  "version": "0.1.0",
-  "exports": {
-    "./unit": "./unit.ts",
-    "./quadlet": "./quadlet.ts"
-  }
-}

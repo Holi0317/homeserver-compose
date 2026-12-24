@@ -1,8 +1,5 @@
-WIP migration from swamp to restate. See beads under epic lab-vwd.
-
-Keeping swamp workflow in worktree for now. We will remove them once the cutover
-is complete. For now swamp models are workflows are for reference and we are not
-running them.
+Homelab setup. Basically ideas from ansible + terraform ideas, but implemented
+in typescript and restate.
 
 # Known issues
 

@@ -1,13 +1,7 @@
-# BEGIN swamp managed section - DO NOT EDIT
-
 # Runtime data (not needed in version control)
-.swamp/
 .restate/
 node_modules/
 dist/
-
-# Local extension sources (developer-specific, not shared)
-.swamp-sources.yaml
 
 # Beads / Dolt files (added by bd init)
 .dolt/

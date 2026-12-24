@@ -1,11 +1,15 @@
 # Master Plan: Hetzner Homelab via Swamp
 
+> **HISTORICAL (2026-12-24):** swamp is decommissioned (`lab-dq8`). The tool,
+> its state, models/workflows YAML, and extensions are removed from the repo
+> (archived as `swamp-archive-20261224.tar.gz` one directory up). The living
+> stack is the Restate/TypeScript implementation under `src/`; see README.md
+> and `bd show lab-vwd.2` for the migration mapping. This file is retained as
+> the record of the swamp-era design intent.
+>
 > Living document for the migration of the homeserver-compose homelab to a
 > Hetzner Cloud VM managed declaratively through
 > [swamp](https://github.com/swamp-club/swamp).
->
-> Agents should read this file before making changes. Update statuses and add
-> notes as work progresses.
 
 ## 1. Objective
 

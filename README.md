@@ -6,13 +6,18 @@ the git tree at [5112411c].
 
 [5112411c]: https://gitlab.com/holi0317/homeserver-compose/-/tree/5112411ceddd0e08aea83dda6cbb7b549e282f96
 
-# Off-swamp tooling (in progress)
+# Off-swamp tooling
 
-The swamp CLI is being replaced. The latest swamp release requires an
-interactive cloud login for core operations, so the automation moves to a fully
-controlled stack built on Restate ([restatedev/restate]). The migration is
-tracked in beads under `lab-vwd` (`bd show lab-vwd.1`); the pinned pre-login
-swamp binary stays as the rollback path until cutover.
+The swamp CLI has been fully replaced. It hard-required an interactive cloud
+login for core operations, so the automation moved to a fully controlled stack
+built on Restate ([restatedev/restate]). The migration was tracked in beads
+under the `lab-vwd` epic; every per-app wave is ported and live-verified, and
+the composed Machine root workflow is registered but has not been live-run
+yet. The swamp-era rollback path is retired (2026-12-24): the pinned swamp
+`.swamp/` state, `models/` + `workflows/` YAML, and `extensions/` are removed
+from the repo (archived one directory up as
+`swamp-archive-20261224.tar.gz`). Rollback is now git history plus the
+Restate journal; there is no second stack to reconverge from.
 
 [restatedev/restate]: https://github.com/restatedev/restate
 

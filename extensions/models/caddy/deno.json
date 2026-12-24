@@ -1,7 +1,0 @@
-{
-  "name": "@holi0317/caddy",
-  "version": "0.1.0",
-  "exports": {
-    "./renderer": "./renderer.ts"
-  }
-}

@@ -1,7 +1,6 @@
 [tools]
 deno = "latest"
 uv = "latest"
-"github:swamp-club/swamp" = "latest"
 "github:gastownhall/beads" = "latest"
 node = "lts"
 pnpm = "latest"

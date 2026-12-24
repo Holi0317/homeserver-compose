@@ -9,17 +9,7 @@ import importPlugin from "eslint-plugin-import-x";
 
 export default defineConfig([
   {
-    ignores: [
-      "node_modules",
-      "dist",
-      // Swamp-era deno code is out of scope for the node project.
-      "extensions/**",
-      "workflows/**",
-      "docker/**",
-      "vaults/**",
-      ".swamp/**",
-      "models/**",
-    ],
+    ignores: ["node_modules", "dist", "docker/**"],
   },
 
   js.configs.recommended,

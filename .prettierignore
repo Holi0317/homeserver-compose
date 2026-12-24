@@ -1,16 +1,9 @@
-# Node project scope only; swamp-era deno/yaml content must not be touched
 .omp/
-.swamp/
-extensions/
-models/
+.restate/
 packages/
-workflows/
 docker/
-vaults/
 docs/
 design/
 files/
 deno.json
-.swamp.yaml
-AGENTS.md
 pnpm-lock.yaml

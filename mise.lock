@@ -79,53 +79,6 @@ url = "https://github.com/gastownhall/beads/releases/download/v1.2.2/beads_1.2.2
 url_api = "https://api.github.com/repos/gastownhall/beads/releases/assets/515294217"
 provenance = "github-attestations"
 
-[[tools."github:swamp-club/swamp"]]
-version = "20260822.011157.0-sha.06b61472"
-backend = "github:swamp-club/swamp"
-
-[tools."github:swamp-club/swamp"."platforms.linux-arm64"]
-checksum = "sha256:13df9bc896bafb8b19db790f64e02d05ab40a745a322828726bc4e3ec2104d84"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-linux-aarch64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467946"
-provenance = "github-attestations"
-
-[tools."github:swamp-club/swamp"."platforms.linux-arm64-musl"]
-checksum = "sha256:13df9bc896bafb8b19db790f64e02d05ab40a745a322828726bc4e3ec2104d84"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-linux-aarch64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467946"
-provenance = "github-attestations"
-
-[tools."github:swamp-club/swamp"."platforms.linux-x64"]
-checksum = "sha256:e0836903c1a0f3760db4520a10371fc710cfd6897cd2f3a683aeb4da815a0c21"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-linux-x86_64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467943"
-provenance = "github-attestations"
-
-[tools."github:swamp-club/swamp"."platforms.linux-x64-musl"]
-checksum = "sha256:e0836903c1a0f3760db4520a10371fc710cfd6897cd2f3a683aeb4da815a0c21"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-linux-x86_64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467943"
-provenance = "github-attestations"
-
-[tools."github:swamp-club/swamp"."platforms.macos-arm64"]
-checksum = "sha256:689417b280ce36806b16a6a31dae185b3ee93d6d02e5e115ee1c82ae08a5833b"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-darwin-aarch64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467940"
-provenance = "github-attestations"
-provenance_verified = true
-
-[tools."github:swamp-club/swamp"."platforms.macos-x64"]
-checksum = "sha256:f15aaadb932c6f41717d16c599ffa8c42efebde8dc71725efafac7e597171a00"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-darwin-x86_64"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467942"
-provenance = "github-attestations"
-
-[tools."github:swamp-club/swamp"."platforms.windows-x64"]
-checksum = "sha256:446998e47e95f206cfd414e885e86963c801c8a77a5d04c323c7afbb9c7bcb1d"
-url = "https://github.com/swamp-club/swamp/releases/download/v20260822.011157.0-sha.06b61472/swamp-windows-x86_64.exe"
-url_api = "https://api.github.com/repos/swamp-club/swamp/releases/assets/524467945"
-provenance = "github-attestations"
-
 [[tools.hk]]
 version = "2.18.0"
 backend = "packslip:github.com/jdx/hk"

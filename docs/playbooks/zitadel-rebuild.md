@@ -3,6 +3,12 @@
 What to do after wiping Zitadel persistent state or standing it up somewhere
 new. Assumes the server itself is healthy (see new-server.md).
 
+> [!WARNING]
+> Written during the swamp era; `swamp` CLI commands below are decommissioned
+> (2026-12-24, `lab-dq8`). Read/write secrets with `op` (1Password `homelab`
+> vault) and converge with `pnpm lab workflow AppZitadel <run-id>` /
+> `pnpm lab workflow AppGrafana <run-id>` instead.
+
 ## 1. Seed the swamp admin service user (manual)
 
 Fresh instance → the vault key is dead. Bootstrap once, authenticated by the

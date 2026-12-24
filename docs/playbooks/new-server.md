@@ -1,8 +1,13 @@
 # Playbook: provision a new server (athena-class)
 
 Manual steps to bring up a fresh Hetzner server in a new DC, then converge it
-with `swamp workflow run machine`. Host reference here is `sg-athena`; adjust
-names as needed.
+with the restate stack (`pnpm lab workflow Machine <run-id>`). Host reference
+here is `sg-athena`; adjust names as needed.
+
+> [!WARNING]
+> Written during the swamp era; `swamp` CLI commands below are decommissioned
+> (2026-12-24, `lab-dq8`). Converge with `pnpm lab workflow Machine
+> <run-id>` and read secrets with `op` (1Password `homelab` vault) instead.
 
 > [!NOTE]  
 > We don't support mutli server setup yet
