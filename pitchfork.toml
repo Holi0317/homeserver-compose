@@ -1,3 +1,5 @@
+namespace = "homelab"
+
 # Local dev daemons, restate POC (lab-vwd.4)
 [daemons.restate]
 run = "./node_modules/.bin/restate-server --base-dir .restate --no-logo --node-name Hollis-MacBook-Air-M2.local --advertised-address http://127.0.0.1:5122/"
