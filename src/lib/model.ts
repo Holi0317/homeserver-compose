@@ -90,20 +90,12 @@ export type ModelMethodContext<
   Spec,
   Args extends ModelArgsSchema | undefined,
   Kind extends ModelMethodKind = "exclusive",
-> = [Args] extends [ModelArgsSchema]
-  ? {
-      ctx: ModelHandlerContext<Kind>;
-      /** Object key: the resource identity of this instance. */
-      key: string;
-      spec: Spec;
-      args: z.output<Args>;
-    }
-  : {
-      ctx: ModelHandlerContext<Kind>;
-      /** Object key: the resource identity of this instance. */
-      key: string;
-      spec: Spec;
-    };
+> = {
+  ctx: ModelHandlerContext<Kind>;
+  /** Object key: the resource identity of this instance. */
+  key: string;
+  spec: Spec;
+} & ([Args] extends [ModelArgsSchema] ? { args: z.output<Args> } : unknown);
 
 /** Fields shared by every model method definition. */
 interface ModelMethodOptions<Args extends ModelArgsSchema | undefined> {
@@ -315,11 +307,12 @@ function prepareMethod<
   Spec extends z.ZodType,
   Args extends ModelArgsSchema | undefined,
   Out,
->(spec: Spec, method: ModelMethod<Spec, Args, Out>) {
+  HandlerSpec extends z.ZodType = Spec,
+>(spec: Spec, method: ModelMethod<HandlerSpec, Args, Out>) {
   const schema = envelopeSchema(spec, method.args);
   const argKeys = method.args ? Object.keys(method.args.shape) : [];
   const invoke = method.handler as (
-    input: ModelMethodContext<z.output<Spec>, Args>,
+    input: ModelMethodContext<z.output<HandlerSpec>, Args>,
   ) => Out;
   return {
     parse(
@@ -341,7 +334,7 @@ function prepareMethod<
       } as ModelMethodContext<z.output<Spec>, Args>;
     },
     async invoke(
-      call: ModelMethodContext<z.output<Spec>, Args>,
+      call: ModelMethodContext<z.output<HandlerSpec>, Args>,
     ): Promise<Awaited<Out>> {
       return await invoke(call);
     },
@@ -404,17 +397,23 @@ export function defineModel<
   ApplyOut = unknown,
   DestroyArgs extends ModelArgsSchema | undefined = undefined,
   DestroyOut = DestroyAbsent,
+  PreparedSpec extends z.output<Spec> = z.output<Spec>,
 >(definition: {
   /** Restate object name. */
   name: Name;
   /** Zod schema of the desired resource spec. */
   spec: Spec;
+  /** Resolve worker-local inputs once for the apply/refresh lifecycle. */
+  resolveSpec?: (
+    ctx: ModelContext,
+    spec: z.output<Spec>,
+  ) => Promise<PreparedSpec>;
   /** Safe spec projection persisted indefinitely in object KV. */
-  snapshotSpec: (spec: z.output<Spec>) => unknown;
+  snapshotSpec: (spec: NoInfer<PreparedSpec>) => unknown;
   /** Optional projection for apply results that contain sensitive data. */
   snapshotApplyResult?: (result: Awaited<ApplyOut>) => unknown;
   /** Sanitize an apply failure before persisting it. */
-  snapshotError?: (error: unknown, spec: z.output<Spec>) => string;
+  snapshotError?: (error: unknown, spec: NoInfer<PreparedSpec>) => string;
   /** Human-readable description, forwarded to the Restate object. */
   description?: string;
   /** Arbitrary key/value metadata, forwarded to the Restate object. */
@@ -422,9 +421,17 @@ export function defineModel<
   /** Restate object options, forwarded as-is. */
   options?: restate.ObjectOptions;
   /** Read actual state without remote mutation and record the observation. */
-  refresh: ExclusiveModelMethod<Spec, undefined, RefreshOut>;
+  refresh: ExclusiveModelMethod<
+    z.ZodType<NoInfer<PreparedSpec>>,
+    undefined,
+    RefreshOut
+  >;
   /** Converge the resource onto the desired spec. */
-  apply: ExclusiveModelMethod<Spec, ApplyArgs, ApplyOut>;
+  apply: ExclusiveModelMethod<
+    z.ZodType<NoInfer<PreparedSpec>>,
+    ApplyArgs,
+    ApplyOut
+  >;
   /** Remove the resource owned by the model and its live snapshot. */
   destroy?: ExclusiveModelMethod<Spec, DestroyArgs, DestroyOut>;
   /** Additional handlers of the resource. */
@@ -453,14 +460,13 @@ export function defineModel<
   const destroy = definition.destroy
     ? prepareMethod(definition.spec, definition.destroy)
     : undefined;
-
   const now = async (ctx: restate.ObjectContext) =>
     new Date(await ctx.date.now()).toISOString();
-  const specDigest = (spec: z.output<Spec>) =>
+  const specDigest = (spec: PreparedSpec) =>
     createHash("sha256").update(JSON.stringify(spec)).digest("hex");
   const recordDesired = async (
     ctx: restate.ObjectContext,
-    spec: z.output<Spec>,
+    spec: PreparedSpec,
   ): Promise<ResourceSnapshot> => {
     const current = await ctx.get<ResourceSnapshot>(RESOURCE_STATE_KEY);
     const snapshot: ResourceSnapshot = {
@@ -478,13 +484,12 @@ export function defineModel<
   };
   const withObservation = (
     snapshot: ResourceSnapshot,
-    spec: z.output<Spec>,
     result: ModelRefreshResult,
     observedAt: string,
   ): ResourceSnapshot => ({
     ...snapshot,
     observation: {
-      specDigest: specDigest(spec),
+      specDigest: snapshot.desired.specDigest,
       observed: result.observed,
       converged: result.converged,
       observedAt,
@@ -493,28 +498,34 @@ export function defineModel<
 
   const refreshHandler: ExclusiveWrappedHandler = async (ctx, input) => {
     const call = refresh.parse(ctx, input);
-    const snapshot = await recordDesired(ctx, call.spec);
-    const result = await refresh.invoke(call);
+    const spec = definition.resolveSpec
+      ? await definition.resolveSpec(ctx, call.spec)
+      : (call.spec as PreparedSpec);
+    const snapshot = await recordDesired(ctx, spec);
+    const result = await refresh.invoke({ ...call, spec });
     ctx.set(
       RESOURCE_STATE_KEY,
-      withObservation(snapshot, call.spec, result, await now(ctx)),
+      withObservation(snapshot, result, await now(ctx)),
     );
     return result;
   };
 
   const applyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
     const call = apply.parse(ctx, input);
-    const snapshot = await recordDesired(ctx, call.spec);
+    const spec = definition.resolveSpec
+      ? await definition.resolveSpec(ctx, call.spec)
+      : (call.spec as PreparedSpec);
+    const snapshot = await recordDesired(ctx, spec);
     try {
-      const result = await apply.invoke(call);
+      const result = await apply.invoke({ ...call, spec });
       const refreshed = await refresh.invoke({
         ctx,
         key: ctx.key,
-        spec: call.spec,
+        spec,
       });
       const finishedAt = await now(ctx);
       ctx.set(RESOURCE_STATE_KEY, {
-        ...withObservation(snapshot, call.spec, refreshed, finishedAt),
+        ...withObservation(snapshot, refreshed, finishedAt),
         lastApply: {
           status: "succeeded",
           finishedAt,
@@ -531,7 +542,7 @@ export function defineModel<
           status: "failed",
           finishedAt: await now(ctx),
           error: definition.snapshotError
-            ? definition.snapshotError(error, call.spec)
+            ? definition.snapshotError(error, spec)
             : modelErrorMessage(error),
         },
       });

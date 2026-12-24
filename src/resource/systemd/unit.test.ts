@@ -40,8 +40,10 @@ function fakeContext(
           apply: async (input: { spec: unknown }) => {
             files.push({ key, spec: input.spec });
             if (options.fileError) {
-              const content = FileSpecSchema.parse(input.spec).content;
-              throw new Error(`upload failed for ${content}`);
+              const spec = FileSpecSchema.parse(input.spec);
+              throw new Error(
+                `upload failed for ${"content" in spec ? spec.content : spec.sourcePath}`,
+              );
             }
             return { changed: options.fileChanged ?? false, digest: "digest" };
           },

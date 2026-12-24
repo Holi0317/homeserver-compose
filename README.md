@@ -100,6 +100,10 @@ Stack and decisions (POC = `lab-vwd.1`):
   digests it, so value rotation shows as drift and apply reconciles. File
   specs may also declare octal `mode` and numeric `owner`/`group` IDs;
   refresh checks that metadata alongside the rendered content digest.
+  For checked-in UTF-8 assets, set `sourcePath` instead of `content`, using a
+  path relative to `files/` (for example, `grafana/host-overview.json`). The
+  worker reads the asset on apply or refresh. Absolute paths, `..` segments,
+  and symlinks that resolve outside `files/` are rejected.
 
 ```sh
 mise install                      # tool toolchain

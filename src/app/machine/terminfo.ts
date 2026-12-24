@@ -1,4 +1,3 @@
-import { readFileSync } from "node:fs";
 import type { TerminfoResource } from "../../resource/terminfo.ts";
 
 /**
@@ -11,9 +10,6 @@ export const ghosttyTerminfo: TerminfoResource = {
   key: "xterm-ghostty",
   spec: {
     ssh: "athena",
-    source: readFileSync(
-      new URL("../../../files/terminfo/xterm-ghostty", import.meta.url),
-      "utf8",
-    ),
+    sourcePath: "terminfo/xterm-ghostty",
   },
 };

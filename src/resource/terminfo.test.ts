@@ -1,5 +1,7 @@
+import { readFile } from "node:fs/promises";
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
+import { ghosttyTerminfo } from "../app/machine/terminfo.ts";
 import { modelRoutes } from "../lib/model.ts";
 import { terminfo, type TerminfoSpec } from "./terminfo.ts";
 
@@ -89,6 +91,16 @@ it("apply compiles the source through tic when the entry is missing", async ({
   expect(pipes[0].localPrefix.text).toBe(spec.source);
   expect(pipes[0].command.script).toContain("tic -x -o /usr/share/terminfo");
   expect(pipes[0].command.script).toContain('rm -f "$t"');
+});
+
+it("compiles the checked-in Ghostty source on demand", async ({ expect }) => {
+  const { ctx, pipes } = fakeContext(false);
+  await routes.object.apply(ctx, { spec: ghosttyTerminfo.spec });
+  const source = await readFile(
+    new URL("../../files/terminfo/xterm-ghostty", import.meta.url),
+    "utf8",
+  );
+  expect(pipes[0]?.localPrefix.text).toBe(source);
 });
 
 it("apply is a no-op when the entry already resolves", async ({ expect }) => {

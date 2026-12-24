@@ -6,6 +6,7 @@ import {
   modelErrorMessage,
   type ModelContext,
 } from "../lib/model.ts";
+import { readRepoFile, RepoFilePathSchema } from "../lib/repo-file.ts";
 import { withResolvedSecretContent } from "../lib/secrets.ts";
 import { sshTarget, type SshTarget } from "./ssh.ts";
 /**
@@ -17,9 +18,7 @@ import { sshTarget, type SshTarget } from "./ssh.ts";
 
 const PREVENT_DESTROY_DEFAULT = false;
 
-export const FileSpecSchema = z.strictObject({
-  /** Exact desired content, optionally containing {{secret:name}} placeholders. */
-  content: z.string(),
+const fileMetadataSchema = z.strictObject({
   /** 1Password references keyed by secret placeholder name. */
   secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
   /** Name of the SSH connection profile. */
@@ -42,7 +41,20 @@ export const FileSpecSchema = z.strictObject({
   preventDestroy: z.boolean().optional(),
 });
 
+export const FileSpecSchema = z.union([
+  fileMetadataSchema.extend({
+    /** Exact desired UTF-8 content, optionally with {{secret:name}} placeholders. */
+    content: z.string(),
+  }),
+  fileMetadataSchema.extend({
+    /** UTF-8 source file relative to the repository's files/ directory. */
+    sourcePath: RepoFilePathSchema,
+  }),
+]);
+
 export type FileSpec = z.input<typeof FileSpecSchema>;
+
+type FileMetadata = z.output<typeof fileMetadataSchema>;
 
 export interface FileRefreshResult {
   converged: boolean;
@@ -72,15 +84,11 @@ function sha256(content: string): string {
 
 async function desiredDigest(
   ctx: ModelContext,
-  spec: FileSpec,
+  content: string,
+  references: FileMetadata["secretReferences"],
 ): Promise<string> {
-  if (spec.secretReferences === undefined) return sha256(spec.content);
-  return await withResolvedSecretContent(
-    ctx,
-    spec.content,
-    spec.secretReferences,
-    sha256,
-  );
+  if (references === undefined) return sha256(content);
+  return await withResolvedSecretContent(ctx, content, references, sha256);
 }
 
 async function remoteDigest(
@@ -99,7 +107,7 @@ async function remoteDigest(
 async function remoteMetadata(
   target: SshTarget,
   path: string,
-  spec: FileSpec,
+  spec: FileMetadata,
 ): Promise<{
   matches: boolean;
   observed: FileRefreshResult["observed"]["metadata"];
@@ -122,6 +130,10 @@ async function remoteMetadata(
 export const file = defineModel({
   name: "File",
   spec: FileSpecSchema,
+  resolveSpec: async (ctx, spec) =>
+    "sourcePath" in spec
+      ? { ...spec, content: await readRepoFile(ctx, spec.sourcePath) }
+      : spec,
   snapshotSpec: ({ content, ...spec }) => ({
     ...spec,
     contentDigest: sha256(content),
@@ -131,7 +143,11 @@ export const file = defineModel({
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<FileRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const wanted = await desiredDigest(ctx, spec);
+      const wanted = await desiredDigest(
+        ctx,
+        spec.content,
+        spec.secretReferences,
+      );
       const digest = await remoteDigest(target, key);
       const metadata = await remoteMetadata(target, key, spec);
       return {
@@ -144,7 +160,11 @@ export const file = defineModel({
   apply: {
     handler: async ({ ctx, key, spec }): Promise<FileApplyResult> => {
       const path = key;
-      const wanted = await desiredDigest(ctx, spec);
+      const wanted = await desiredDigest(
+        ctx,
+        spec.content,
+        spec.secretReferences,
+      );
       const target = sshTarget(ctx, spec.ssh);
       const observed = await remoteDigest(target, path);
       const metadata = await remoteMetadata(target, path, spec);

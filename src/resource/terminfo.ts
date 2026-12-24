@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../lib/model.ts";
+import { readRepoFile, RepoFilePathSchema } from "../lib/repo-file.ts";
 import { sshTarget, type SshTarget } from "./ssh.ts";
 
 /**
@@ -22,12 +23,18 @@ const EntryNameSchema = z
     "Terminfo entry names contain only letters, digits, dots, hyphens, and underscores",
   );
 
-export const TerminfoSpecSchema = z.strictObject({
+const terminfoTargetSchema = z.strictObject({
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  /** Terminfo source text compiled into /usr/share/terminfo by `tic -x`. */
-  source: z.string().min(1),
 });
+
+export const TerminfoSpecSchema = z.union([
+  terminfoTargetSchema.extend({
+    /** Terminfo source text compiled into /usr/share/terminfo by `tic -x`. */
+    source: z.string().min(1),
+  }),
+  terminfoTargetSchema.extend({ sourcePath: RepoFilePathSchema }),
+]);
 
 /** Validate the entry name carried by the object key. */
 function entryName(key: string): string {
@@ -98,10 +105,12 @@ export const terminfo = defineModel({
   name: "Terminfo",
   spec: TerminfoSpecSchema,
   snapshotSpec: (spec) => {
+    if ("sourcePath" in spec) return spec;
     const { source, ...safeSpec } = spec;
     return { ...safeSpec, sourceDigest: digestOf(source) };
   },
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.source]),
+  snapshotError: (error, spec) =>
+    modelErrorMessage(error, ["source" in spec ? spec.source : undefined]),
 
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<TerminfoRefreshResult> => {
@@ -118,7 +127,11 @@ export const terminfo = defineModel({
       const target = sshTarget(ctx, spec.ssh);
       const installed = await probeEntry(target, entry);
       if (installed) return { changed: false };
-      await compileEntry(target, entry, spec.source);
+      const source =
+        "sourcePath" in spec
+          ? await readRepoFile(ctx, spec.sourcePath)
+          : spec.source;
+      await compileEntry(target, entry, source);
       return { changed: true };
     },
   },

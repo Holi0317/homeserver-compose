@@ -413,6 +413,10 @@ export const file = defineModel({
 - `name` supplies the Restate object name.
 - `spec` is the Zod schema of the desired resource spec. Every method receives
   the validated spec, so desired state and destroy guards live in one place.
+  If a resource uses worker-local inputs, `resolveSpec` can resolve them once
+  for apply (including its post-apply refresh) or refresh. Use `ctx.run` for
+  the read so replay sees the same input. Its result is used for snapshots;
+  destroy and custom methods still receive the declared spec.
 - `snapshotSpec` returns a safe projection for indefinite object-KV retention.
   Raw file/unit content, credentials, and other secrets must be omitted or
   replaced by digests. `snapshotApplyResult` can project sensitive apply
