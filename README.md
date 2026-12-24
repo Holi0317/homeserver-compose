@@ -104,6 +104,9 @@ Stack and decisions (POC = `lab-vwd.1`):
   path relative to `files/` (for example, `grafana/host-overview.json`). The
   worker reads the asset on apply or refresh. Absolute paths, `..` segments,
   and symlinks that resolve outside `files/` are rejected.
+- **Ghostty terminfo**: machine bootstrap stages the checked-in source and
+  recompiles it with `tic` on every run. Run bootstrap again after correcting
+  a compilation failure.
 
 ```sh
 mise install                      # tool toolchain

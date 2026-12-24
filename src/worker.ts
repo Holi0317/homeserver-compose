@@ -21,7 +21,6 @@ import { valkeyUser } from "./resource/valkey/user.ts";
 import { ssh } from "./resource/ssh.ts";
 import { aptPackages } from "./resource/apt/packages.ts";
 import { aptRepository } from "./resource/apt/repository.ts";
-import { terminfo } from "./resource/terminfo.ts";
 import { systemdUnit } from "./resource/systemd/unit.ts";
 import { zitadelGrant } from "./resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "./resource/zitadel/oidc-app.ts";
@@ -49,7 +48,6 @@ void restate.serve({
     zitadelGrant,
     aptPackages,
     aptRepository,
-    terminfo,
     appCaddy,
     appHttpbin,
     appGrafana,

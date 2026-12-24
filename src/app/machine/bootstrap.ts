@@ -1,7 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
 import { aptPackages } from "../../resource/apt/packages.ts";
 import { aptRepository } from "../../resource/apt/repository.ts";
-import { terminfo } from "../../resource/terminfo.ts";
 import { managedFile } from "../file.ts";
 import { unit } from "../unit.ts";
 import {
@@ -18,7 +17,7 @@ import {
   podmanRegistriesDir,
 } from "./dirs.ts";
 import { packages } from "./packages.ts";
-import { ghosttyTerminfo } from "./terminfo.ts";
+import { installGhosttyTerminfo } from "./terminfo.ts";
 import { tailscaleRepo } from "./tailscale-repo.ts";
 import { journaldUnit, podmanPruneService, podmanPruneTimer } from "./units.ts";
 import { persistentMount } from "./mounts.ts";
@@ -35,7 +34,6 @@ export interface RunSummary {
   unitsChanged: string[];
   /** True when systemd-journald was restarted (swamp restart parity). */
   journaldRestarted: boolean;
-  terminfoChanged: boolean;
 }
 
 /**
@@ -44,8 +42,8 @@ export interface RunSummary {
  * resource), the base package set, the persistent storage mount, the base
  * OS config files with their drop-in directories, the podman prune pair,
  * the journald size limit with its explicit restart, and the Ghostty
- * terminfo entry. Steps run in the swamp dependency order; on a converged
- * host every step is a probe-only no-op except the journald restart.
+ * terminfo entry. Steps run in the swamp dependency order. Journald is
+ * restarted and terminfo is recompiled on every run.
  */
 export const machineBootstrap = restate.workflow({
   name: "MachineBootstrap",
@@ -90,9 +88,7 @@ export const machineBootstrap = restate.workflow({
         action: "restart",
         force: true,
       });
-      const entry = await ctx
-        .objectClient(terminfo, ghosttyTerminfo.key)
-        .apply({ spec: ghosttyTerminfo.spec });
+      await installGhosttyTerminfo(ctx);
 
       return {
         repositoryChanged: repository.changed,
@@ -101,7 +97,6 @@ export const machineBootstrap = restate.workflow({
         configFilesChanged,
         unitsChanged,
         journaldRestarted: journald.action === "restart",
-        terminfoChanged: entry.changed,
       };
     },
   },
