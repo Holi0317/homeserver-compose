@@ -11,6 +11,7 @@ import {
   runnerSha256,
   runnerStagingPath,
   shlexQuote,
+  type ScriptShell,
 } from "./runner.ts";
 import type { SshProfile } from "./ssh.ts";
 
@@ -87,7 +88,7 @@ describe("buildRunnerRequest", () => {
     });
   });
 
-  it("carries script mode, env, cwd, and umask", () => {
+  it("resolves script mode into a hardened bash argv template", () => {
     const { payload } = buildRunnerRequest(
       { script: "true" },
       {
@@ -101,21 +102,76 @@ describe("buildRunnerRequest", () => {
     const request = JSON.parse(
       payload.subarray(4, 4 + length).toString("utf8"),
     );
+    expect(request.argv).toEqual([
+      "bash",
+      "--noprofile",
+      "--norc",
+      "-e",
+      "-o",
+      "pipefail",
+      "{0}",
+    ]);
     expect(request.script).toBe("true");
     expect(request.env).toEqual({ INPUT: "value" });
     expect(request.cwd).toBe("/srv");
     expect(request.umask).toBe("027");
   });
 
+  it("resolves an explicit or custom interpreter", () => {
+    const sh = buildRunnerRequest({ script: "true" }, { shell: "sh" }, 1);
+    const python = buildRunnerRequest(
+      { script: "import sys" },
+      { shell: "python" },
+      1,
+    );
+    const dash = buildRunnerRequest(
+      { script: "true" },
+      { shell: ["dash", "-e", "{0}"] },
+      1,
+    );
+    expect(JSON.parse(sh.payload.subarray(4).toString("utf8")).argv).toEqual([
+      "sh",
+      "-e",
+      "{0}",
+    ]);
+    expect(
+      JSON.parse(python.payload.subarray(4).toString("utf8")).argv,
+    ).toEqual(["python3", "{0}"]);
+    expect(JSON.parse(dash.payload.subarray(4).toString("utf8")).argv).toEqual([
+      "dash",
+      "-e",
+      "{0}",
+    ]);
+  });
+
   it("rejects hostile data early", () => {
     expect(() => buildRunnerRequest([], {}, 1)).toThrow(/argv/);
     expect(() => buildRunnerRequest([""], {}, 1)).toThrow(/argv/);
+    expect(() => buildRunnerRequest(["true"], { shell: "bash" }, 1)).toThrow(
+      /shell applies only to script mode/,
+    );
+    expect(() => buildRunnerRequest(["{0}"], {}, 1)).toThrow(/script mode/);
     expect(() =>
       buildRunnerRequest(["true"], { env: { "bad-name": "x" } }, 1),
     ).toThrow(/environment variable name/);
     expect(() => buildRunnerRequest(["true"], { umask: "999" }, 1)).toThrow(
       /octal/,
     );
+    expect(() =>
+      buildRunnerRequest(
+        { script: "true" },
+        // The model boundary admits any string; the controller must
+        // reject names it has no preset for.
+        { shell: "zsh" as ScriptShell },
+        1,
+      ),
+    ).toThrow(/Unknown script interpreter/);
+    expect(() => buildRunnerRequest({ script: "" }, {}, 1)).toThrow(
+      /script must be a non-empty string/,
+    );
+    expect(() =>
+      buildRunnerRequest({ script: "true" }, { shell: ["dash", "-e"] }, 1),
+    ).toThrow(/exactly one '\{0\}' word/);
   });
 });
 

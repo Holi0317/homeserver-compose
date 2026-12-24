@@ -20,8 +20,10 @@ Request fields::
 
   v         int, must equal RUNNER_VERSION
   nonce     str, no ":" or NUL bytes
-  argv      list[str]   -- executed directly, no shell (or: script)
-  script    str         -- run as /bin/sh -c with the request environment
+  argv      list[str]   -- child argv; a "{0}" word is the staged script
+                           path when the request carries a script
+  script    str         -- optional; written to a private temp file whose
+                           path replaces every "{0}" word in argv
   env       {name: value} overlaid on an explicit base environment
   cwd       str         -- working directory of the child
   umask     str         -- octal process mask, e.g. "027"
@@ -41,12 +43,12 @@ import json
 import os
 import pwd
 import re
-import signal
 import subprocess
 import sys
+import tempfile
 import threading
 
-RUNNER_VERSION = 1
+RUNNER_VERSION = 2
 TRAILER_PREFIX = b"\0offswamp:"
 MAX_REQUEST_BYTES = 16 * 1024 * 1024
 
@@ -55,7 +57,10 @@ MAX_REQUEST_BYTES = 16 * 1024 * 1024
 # privileged and an unprivileged profile (design/remote-execution.md).
 BASE_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 BASE_LANG = "C.UTF-8"
-SCRIPT_SHELL = "/bin/sh"
+# The argv word the controller uses as the placeholder for the staged
+# script path. The controller resolves preset interpreters (bash, sh,
+# python) into argv templates; the runner only stages and substitutes.
+SCRIPT_PLACEHOLDER = "{0}"
 
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 UMASK_RE = re.compile(r"^[0-7]{1,4}$")
@@ -125,26 +130,28 @@ def parse_request(raw: bytes) -> dict:
 
 def validate_request(request: dict) -> None:
     """Field validation; the nonce is trusted, so errors get a trailer."""
-    has_argv = "argv" in request
-    has_script = "script" in request
-    if has_argv == has_script:
-        raise RequestError("request needs exactly one of argv or script")
-    if has_argv:
-        argv = request["argv"]
-        if (
-            not isinstance(argv, list)
-            or not argv
-            or not all(isinstance(word, str) for word in argv)
-            or not argv[0]
-        ):
-            raise RequestError(
-                "argv must be a non-empty list of strings with a non-empty "
-                "program"
-            )
-    else:
-        script = request["script"]
-        if not isinstance(script, str) or not script:
-            raise RequestError("script must be a non-empty string")
+    argv = request.get("argv")
+    if (
+        not isinstance(argv, list)
+        or not argv
+        or not all(isinstance(word, str) for word in argv)
+        or not argv[0]
+    ):
+        raise RequestError(
+            "argv must be a non-empty list of strings with a non-empty "
+            "program"
+        )
+
+    script = request.get("script")
+    if script is not None and (not isinstance(script, str) or not script):
+        raise RequestError("script must be a non-empty string")
+    has_placeholder = SCRIPT_PLACEHOLDER in argv
+    if script is not None and not has_placeholder:
+        raise RequestError(
+            'argv needs a "{0}" word when the request carries a script'
+        )
+    if script is None and has_placeholder:
+        raise RequestError('a "{0}" word in argv needs a script')
 
     env = request.get("env")
     if env is not None:
@@ -225,14 +232,28 @@ def forward(source, sink) -> None:
         pass
 
 
-def child_argv(request: dict) -> list[str]:
-    if "argv" in request:
-        return request["argv"]
-    return [SCRIPT_SHELL, "-c", request["script"]]
-
-
 def execute(request: dict) -> dict:
-    argv = child_argv(request)
+    argv = request["argv"]
+    script = request.get("script")
+    staged: str | None = None
+    if script is not None:
+        # A private file, not a pipe: interpreters expect seekable input,
+        # and a pipe would need a concurrent writer past its buffer. The
+        # file lives for the duration of the child and is removed after it.
+        descriptor, staged = tempfile.mkstemp(prefix="offswamp-script-")
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stage:
+            stage.write(script)
+        argv = [
+            staged if word == SCRIPT_PLACEHOLDER else word for word in argv
+        ]
+    try:
+        return run_child(argv, request)
+    finally:
+        if staged is not None:
+            os.unlink(staged)
+
+
+def run_child(argv: list[str], request: dict) -> dict:
     env = child_environment(request.get("env"))
     cwd = request.get("cwd")
     umask = request.get("umask")

@@ -47,6 +47,9 @@ export const SshShellSpecSchema = z.strictObject({
     .string()
     .regex(/^[0-7]{1,4}$/)
     .optional(),
+  /** Interpreter of a script command: a preset name (`bash` — the default,
+   * `sh`, `python`) or an argv template with a `{0}` word. */
+  shell: z.union([z.string().min(1), z.array(z.string()).min(1)]).optional(),
 });
 
 /** Exit codes a command may return without failing the invocation. */

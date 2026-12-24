@@ -19,6 +19,7 @@ import {
   runnerInvocation,
   runnerSha256,
   runnerStagingPath,
+  type ScriptShell,
 } from "./runner.ts";
 
 /**
@@ -76,6 +77,21 @@ export interface SshRunOptions {
   shell?: ShellSpec;
 }
 
+/**
+ * One remote command, in the shape of a GitHub Actions step:
+ *
+ * - `string[]` is argv mode: one program, executed directly with no shell and
+ *   no quoting. Prefer it whenever a single program suffices.
+ * - `{ script }` is a `run:` block: the runner stages the source to a
+ *   private temp file and executes it through the interpreter named in
+ *   `shell.shell` — `bash --noprofile --norc -e -o pipefail` by default, so
+ *   a failing command or pipeline fails the script (`$0` names the staged
+ *   file; use `trap … EXIT` for cleanup). The script must be a constant
+ *   string. Pass every dynamic value through `shell.env` (like a step's
+ *   `env:`) and never interpolate it into the script source, not even with
+ *   `shlexQuote`. Bulk data and secrets travel on the channel's stdin via
+ *   `pipeExec`, never in argv or script source.
+ */
 export type RemoteCommand = string[] | { script: string };
 export type LocalProducer =
   { argv: string[]; stripNewlines?: boolean } | { text: string };
@@ -119,6 +135,12 @@ export interface ShellSpec {
   cwd?: string;
   /** Octal process mask, e.g. `027`. */
   umask?: string;
+  /**
+   * Interpreter a script runs through, like a GitHub Actions `shell:`
+   * value: a preset name (`bash` — the default, `sh`, `python`) or an argv
+   * template whose `{0}` word is the staged script path. Script mode only.
+   */
+  shell?: ScriptShell;
 }
 
 export class ExecFailure extends Error {

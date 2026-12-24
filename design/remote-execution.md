@@ -49,11 +49,18 @@ The rules:
 2. Every invocation sends a constant command string, `exec python3 <runner
    path>`. No dynamic value ever appears in shell source.
 3. The request travels on the channel's stdin as a length-prefixed JSON
-   document: `{ v, argv | script, env, cwd, umask, stdin, timeoutMs }`. The
+   document: `{ v, argv, script?, env, cwd, umask, stdin, timeoutMs }`. The
    child's own stdin follows the request when the request asks for it.
-4. `argv` mode executes the program directly, without a shell and without
-   quoting. `script` mode runs the script through `sh -c` with the environment
-   set in the child process.
+4. `argv` executes the program directly, without a shell and without
+   quoting. A request with a `script` stages it to a private temp file and
+   replaces every `{0}` word in `argv` with the file's path. The controller
+   resolves the interpreter first, like a GitHub Actions `shell:` value:
+   the presets are `bash --noprofile --norc -e -o pipefail {0}` (the
+   default), `sh -e {0}`, and `python3 {0}`; a custom value is an argv
+   template with one `{0}` word. The runner never interprets a shell: it
+   stages, substitutes the path, and execs. `$0` in a script names the
+   staged file, and the staged file is removed once the child exits (a
+   SIGKILLed runner can leak it, like any temp file in `/tmp`).
 5. The result returns as a nonce-prefixed JSON trailer on stderr. The nonce
    comes from the request, so child output cannot be mistaken for the
    trailer.
@@ -71,6 +78,37 @@ SSH environment requests are not part of this design. `AcceptEnv` defaults to
 `TERM`, and the client sends environment requests without asking for a reply,
 so the target drops them. The runner sets the environment of the child process
 instead, which is how arbitrary environment reaches the command.
+
+## Writing commands
+
+The command API follows the GitHub Actions step model, which is the easiest
+way to reason about it:
+
+| GitHub Actions step | This transport |
+| --- | --- |
+| `run:` | `{ script }` (script mode) |
+| a step with no shell of its own | argv mode (`string[]`) |
+| `shell: bash` (default) / `shell: python` / custom `{0}` template | `shell.shell` |
+| step `env:` | `shell.env`, set in the child process |
+| action input via stdin | `pipeExec` stdin payload |
+| "pass secrets via env, don't interpolate into `run:`" | constant script + env |
+
+Model authors compose a command in this order:
+
+1. **Argv mode first.** One program with known arguments needs no shell, no
+   quoting, and no environment. Dynamic values are argv words.
+2. **Script mode means a constant script.** The script source never contains
+   a dynamic value — parameters ride in `shell.env`, exactly like a step's
+   `env:`. An interpolated script (even quoted with `shlexQuote`) is the
+   injection class this substrate exists to rule out, and a constant script is
+   trivially reviewable.
+3. **Bulk data and secrets travel on stdin** (`pipeExec`), never in argv,
+   env, or script source.
+
+One honest exception: env is word-valued, so a *dynamic argument list* cannot
+ride in env cleanly. Build argv mode instead. Only a stdin-secret requirement
+(as in `valkey/_lib.ts`, where the credential must reach a container-local
+CLI without crossing argv) justifies quoted interpolation in a script.
 
 The runner is the transport's execution substrate and belongs to the
 transport owner.

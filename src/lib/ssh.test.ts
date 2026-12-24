@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { Server as SshServer, utils, type Connection } from "ssh2";
-import { RUNNER_SOURCE_PATH, runnerSha256 } from "./runner.ts";
+import { RUNNER_SOURCE_PATH, RUNNER_VERSION, runnerSha256 } from "./runner.ts";
 import {
   exec,
   execLocal,
@@ -178,7 +178,7 @@ async function commandServer(
                       Buffer.from(
                         `\0offswamp:${request.nonce}:` +
                           JSON.stringify({
-                            v: 1,
+                            v: RUNNER_VERSION,
                             exitCode: 0,
                             signal: null,
                             timedOut: false,
@@ -385,6 +385,44 @@ it("carries remote data in the request, never in shell source", async ({
 
     const failed = await exec(server.profile, ["/bin/sh", "-c", "exit 3"]);
     expect(failed.exitCode).toBe(3);
+  } finally {
+    server.close();
+  }
+});
+
+it("stages scripts and runs them under the named interpreter", async ({
+  expect,
+}) => {
+  const server = await commandServer();
+  try {
+    // Default: hardened bash on a staged file. Errexit stops the script at
+    // the first failure, pipefail fails the pipeline, and $0 names the
+    // private file the runner staged for this invocation.
+    const staged = await exec(server.profile, { script: "printf '%s' $0" });
+    expect(staged.stdout).toMatch(/offswamp-script-/);
+    const errexit = await exec(server.profile, {
+      script: "printf before; false; printf after",
+    });
+    expect(errexit.stdout).toBe("before");
+    expect(errexit.exitCode).toBe(1);
+    const pipefail = await exec(server.profile, {
+      script: "false | true",
+    });
+    expect(pipefail.exitCode).not.toBe(0);
+
+    const sh = await exec(
+      server.profile,
+      { script: "printf sh" },
+      { shell: { shell: "sh" } },
+    );
+    expect(sh.stdout).toBe("sh");
+
+    const python = await exec(
+      server.profile,
+      { script: "import sys; print(sys.version_info[0])" },
+      { shell: { shell: "python" } },
+    );
+    expect(python.stdout.trim()).toBe("3");
   } finally {
     server.close();
   }
