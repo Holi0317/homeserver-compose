@@ -2,8 +2,9 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 
 /**
  * Instance port of models/apps/postgres/container.yaml — the shared
- * PostgreSQL 16 quadlet. The superuser password is resolved from 1Password
- * into the POSTGRES_PASSWORD environment at write time and never journaled.
+ * PostgreSQL 16 quadlet. The superuser password is injected via the
+ * postgres-superuser podman secret (lab-27i); POSTGRES_PASSWORD only
+ * matters at initdb — rotation is owned by the PostgresRole SCRAM path.
  * Apply matches the swamp allowRecreate: false: no forced restart, leaving
  * container convergence to systemd (clients such as grafana depend on this
  * database staying up).
@@ -15,9 +16,6 @@ export const container: SystemdUnitResource = {
     enabled: true,
     state: "running",
     preventDestroy: true,
-    secretReferences: {
-      superuserPassword: "op://homelab/postgres.superuser/password",
-    },
     content: `[Unit]
 Description=Postgres 16
 Wants=postgres-network.service
@@ -31,7 +29,7 @@ ContainerName=postgres
 User=70:70
 Environment=POSTGRES_USER=postgres
 Environment=POSTGRES_DB=postgres
-Environment=POSTGRES_PASSWORD={{secret:superuserPassword}}
+Secret=postgres-superuser,type=env,target=POSTGRES_PASSWORD
 Environment=POSTGRES_HOST_AUTH_METHOD=scram-sha-256
 Environment=POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --encoding=UTF8 --locale=en_US.UTF8
 Volume=/srv/persistent/postgres/16:/var/lib/postgresql/data:Z

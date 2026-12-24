@@ -8,10 +8,6 @@ export const container: SystemdUnitResource = {
     enabled: true,
     state: "running",
     preventDestroy: true,
-    secretReferences: {
-      adminPassword: "op://homelab/grafana.admin-password/password",
-      databasePassword: "op://homelab/grafana.db-password/password",
-    },
     content: `[Unit]
 Wants=metrics-network.service postgres-network.service ingress-network.service grafana-data-dir.service
 After=metrics-network.service postgres.service ingress-network.service grafana-data-dir.service
@@ -21,6 +17,8 @@ Requires=metrics-network.service postgres.service ingress-network.service grafan
 Image=docker.io/grafana/grafana:13.0.7
 ContainerName=grafana
 User=65534:65534
+Secret=grafana-admin-password,type=mount
+Secret=grafana-db-password,type=mount
 Network=metrics.network
 Network=postgres.network
 Network=ingress.network
@@ -30,12 +28,12 @@ Volume=/etc/grafana/provisioning:/etc/grafana/provisioning:ro,Z
 Volume=/etc/grafana/grafana.ini:/etc/grafana/grafana.ini:ro,Z
 Volume=/etc/grafana/dashboards:/etc/grafana/dashboards:ro,Z
 Environment=GF_SECURITY_ADMIN_USER=admin
-Environment=GF_SECURITY_ADMIN_PASSWORD={{secret:adminPassword}}
+Environment=GF_SECURITY_ADMIN_PASSWORD__FILE=/run/secrets/grafana-admin-password
 Environment=GF_DATABASE_TYPE=postgres
 Environment=GF_DATABASE_HOST=postgres:5432
 Environment=GF_DATABASE_NAME=grafana
 Environment=GF_DATABASE_USER=grafana
-Environment=GF_DATABASE_PASSWORD={{secret:databasePassword}}
+Environment=GF_DATABASE_PASSWORD__FILE=/run/secrets/grafana-db-password
 Environment=GF_AUTH_ANONYMOUS_ENABLED=false
 Environment=GF_USERS_ALLOW_SIGN_UP=false
 Environment=GF_ANALYTICS_REPORTING_ENABLED=false

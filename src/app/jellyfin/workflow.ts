@@ -1,4 +1,5 @@
 import * as restate from "@restatedev/restate-sdk";
+import { podmanSecret } from "../../resource/podman/secret.ts";
 import { zitadelGrant } from "../../resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "../../resource/zitadel/oidc-app.ts";
 import { zitadelProject } from "../../resource/zitadel/project.ts";
@@ -9,6 +10,7 @@ import { dataDir } from "./data-dir.ts";
 import { adminGrant } from "./grant-admin.ts";
 import { metricsEnable } from "./metrics-enable.ts";
 import { oidcApp } from "./oidc-app.ts";
+import { oidcSecret } from "./oidc-secret.ts";
 import { project } from "./project.ts";
 import { accessRole } from "./role-access.ts";
 import { adminRole } from "./role-admin.ts";
@@ -55,6 +57,9 @@ export const appJellyfin = restate.workflow({
 
       await unit(ctx, dataDir).apply({});
       await unit(ctx, metricsEnable).apply({});
+      await ctx.objectClient(podmanSecret, oidcSecret.key).apply({
+        spec: oidcSecret.spec,
+      });
       const appliedContainer = await unit(ctx, container(oidc.clientId)).apply(
         {},
       );

@@ -83,11 +83,23 @@ Stack and decisions (POC = `lab-vwd.1`):
   `src/lib/human-gate.ts` pairs durable promise wait/resolve calls.
 - **Secrets**: `op read` values are streamed into their consuming activity.
   Never return secret values from `ctx.run`; journal only non-secret results.
-  File and unit specs can use `{{secret:name}}` placeholders plus a
-  `secretReferences` map of 1Password references. The SSH write activity
-  resolves the template without journaling the rendered content. File specs
-  may also declare octal `mode` and numeric `owner`/`group` IDs; refresh checks
-  that metadata alongside the rendered content digest.
+  For container-consumed credentials the preferred mechanism is a
+  `PodmanSecret` resource plus a quadlet `Secret=` directive (caddy is the
+  reference: `src/app/caddy/cloudflare-secret.ts` + `container.ts`). Apply is
+  an unconditional `podman secret create --replace`, so any workflow re-run
+  converges rotated values; `type=env`/`type=mount` values reach a container
+  only on its next start, and restarts are opt-in per workflow call site
+  (grafana restarts each run; postgres/zitadel/jellyfin never). The
+  `{{secret:name}}` placeholders plus a `secretReferences` map remain the
+  sanctioned fallback for host-kernel consumers (CIFS credentials and
+  mounts), for valkey until lab-vwd.23 lands, and per-value where the
+  consumer cannot take an env-injected secret (grafana's telegram contact
+  point re-types numeric values; zitadel's start-from-init rejects the
+  no-admin granular DB env form): the SSH write activity resolves the
+  template without journaling rendered content, and refresh re-resolves and
+  digests it, so value rotation shows as drift and apply reconciles. File
+  specs may also declare octal `mode` and numeric `owner`/`group` IDs;
+  refresh checks that metadata alongside the rendered content digest.
 
 ```sh
 mise install                      # tool toolchain

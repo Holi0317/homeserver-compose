@@ -7,9 +7,9 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
  * The client secret resolves from the 1Password credential item swamp
  * saved when the OIDC app was created — its auto-generated name embeds
  * the Zitadel app id, so recreate-the-app rotations require updating
- * that item (interim {{secret:}} parity; podman-secret migration is
- * lab-27i). Apply matches the swamp allowRecreate: false — no forced
- * restart, the user-facing container is left to systemd.
+ * that item (injected via the jellyfin-oidc-client-secret podman
+ * secret, lab-27i). Apply matches the swamp allowRecreate: false — no
+ * forced restart, the user-facing container is left to systemd.
  */
 export function container(clientId: string): SystemdUnitResource {
   return {
@@ -19,10 +19,6 @@ export function container(clientId: string): SystemdUnitResource {
       enabled: true,
       state: "running",
       preventDestroy: true,
-      secretReferences: {
-        oidcClientSecret:
-          "op://homelab/holi0317-zitadel-oidc-app-c2306758-6382-479a-a427-46e57eca51b7-apply-credential-credential-clientSecret/password",
-      },
       content: `[Unit]
 Description=Jellyfin media server (tailnet-only)
 Wants=ingress-network.service metrics-network.service jellyfin-data-dir.service
@@ -49,7 +45,7 @@ Environment=JELLYFIN_PublishedServerUrl=https://jellyfin.tail351aa.ts.net
 # declared here or it falls back to its default.
 Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__OidEndpoint=https://auth.holi0317.net/.well-known/openid-configuration
 Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__OidClientId=${clientId}
-Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__OidSecret={{secret:oidcClientSecret}}
+Secret=jellyfin-oidc-client-secret,type=env,target=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__OidSecret
 Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__Enabled=true
 Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__EnableAuthorization=true
 Environment=JELLYFIN_SSO_CONFIG__OidConfigs__zitadel__EnableAllFolders=true

@@ -1,6 +1,7 @@
 import * as restate from "@restatedev/restate-sdk";
 import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
+import { podmanSecret } from "../../resource/podman/secret.ts";
 import { unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { database } from "./database.ts";
@@ -8,6 +9,7 @@ import { dataDir } from "./data-dir.ts";
 import { network } from "./network.ts";
 import { ready } from "./ready.ts";
 import { role } from "./role.ts";
+import { superuserSecret } from "./superuser-secret.ts";
 
 export type RunInput = Record<string, never>;
 
@@ -34,6 +36,9 @@ export const appPostgres = restate.workflow({
     ): Promise<RunSummary> => {
       await unit(ctx, dataDir).apply({});
       await unit(ctx, network).apply({});
+      await ctx.objectClient(podmanSecret, superuserSecret.key).apply({
+        spec: superuserSecret.spec,
+      });
       const appliedContainer = await unit(ctx, container).apply({});
       await unit(ctx, ready).apply({});
       const appliedRole = await ctx.objectClient(postgresRole, role.key).apply({

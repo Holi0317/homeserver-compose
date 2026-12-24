@@ -1,6 +1,7 @@
 import * as restate from "@restatedev/restate-sdk";
 import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
+import { podmanSecret } from "../../resource/podman/secret.ts";
 import { zitadelGrant } from "../../resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "../../resource/zitadel/oidc-app.ts";
 import { zitadelProject } from "../../resource/zitadel/project.ts";
@@ -23,6 +24,7 @@ import { project } from "./project.ts";
 import { adminRole } from "./role-admin.ts";
 import { viewerRole } from "./role-viewer.ts";
 import { role } from "./role.ts";
+import { adminPasswordSecret, dbPasswordSecret } from "./secrets.ts";
 
 export type RunInput = Record<string, never>;
 
@@ -78,6 +80,12 @@ export const appGrafana = restate.workflow({
         ctx,
         config(oidc.clientId),
       ).apply();
+      await ctx.objectClient(podmanSecret, adminPasswordSecret.key).apply({
+        spec: adminPasswordSecret.spec,
+      });
+      await ctx.objectClient(podmanSecret, dbPasswordSecret.key).apply({
+        spec: dbPasswordSecret.spec,
+      });
 
       const appliedContainer = await unit(ctx, container).apply({});
       const restarted = await unit(ctx, container).apply({

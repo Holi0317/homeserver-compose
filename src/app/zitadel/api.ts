@@ -2,12 +2,14 @@ import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 
 /**
  * Instance port of models/apps/zitadel/api.yaml — the Zitadel identity API.
- * The three vault values from the swamp model (master key, PostgreSQL DSN
- * password, first-instance admin password) resolve from 1Password through
- * {{secret:}} placeholders without journaling rendered content (interim
- * parity; podman-secret migration is lab-27i). Apply matches the swamp
- * allowRecreate: false — no forced restart, the identity provider is left
- * to systemd.
+ * The master key and first-instance admin password are injected as env
+ * vars via podman secrets (lab-27i) — rendered content is never
+ * journaled. The PostgreSQL DSN stays on the {{secret:}} file path
+ * (lab-27i sanctioned fallback): with granular DB env vars and no admin
+ * section, start-from-init attempts a maintenance connection as the
+ * default postgres user and fails SASL auth; the DSN form skips that
+ * step. Apply matches the swamp allowRecreate: false — no forced
+ * restart, the identity provider is left to systemd.
  */
 export const api: SystemdUnitResource = {
   key: "zitadel-api.container",
@@ -17,9 +19,7 @@ export const api: SystemdUnitResource = {
     state: "running",
     preventDestroy: true,
     secretReferences: {
-      masterKey: "op://homelab/zitadel.master-key/password",
       postgresPassword: "op://homelab/postgres.zitadel.password/password",
-      adminPassword: "op://homelab/zitadel.admin-password/password",
     },
     content: `[Unit]
 Description=Zitadel identity API
@@ -36,7 +36,9 @@ Network=zitadel.network
 Network=postgres.network
 Network=ingress.network
 Volume=/srv/persistent/zitadel/bootstrap:/zitadel/bootstrap:Z
-Exec=start-from-init --masterkey '{{secret:masterKey}}'
+Secret=zitadel-master-key,type=env,target=ZITADEL_MASTERKEY
+Secret=zitadel-admin-password,type=env,target=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD
+Exec=start-from-init --masterkeyFromEnv
 Environment=ZITADEL_PORT=8080
 Environment=ZITADEL_EXTERNALDOMAIN=auth.holi0317.net
 Environment=ZITADEL_EXTERNALPORT=443
@@ -47,7 +49,6 @@ Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_USERNAME=zitadel-admin
 Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_FIRSTNAME=ZITADEL
 Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_LASTNAME=Admin
 Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_EMAIL_ADDRESS=admin@holi0317.net
-Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORD={{secret:adminPassword}}
 Environment=ZITADEL_FIRSTINSTANCE_ORG_HUMAN_PASSWORDCHANGEREQUIRED=false
 Environment=ZITADEL_FIRSTINSTANCE_LOGINCLIENTPATPATH=/zitadel/bootstrap/login-client.pat
 Environment=ZITADEL_FIRSTINSTANCE_ORG_LOGINCLIENT_MACHINE_USERNAME=login-client
