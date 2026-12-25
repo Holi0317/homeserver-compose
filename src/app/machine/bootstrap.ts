@@ -16,7 +16,7 @@ import {
   podmanConfDir,
   podmanRegistriesDir,
 } from "./dirs.ts";
-import { packages } from "./packages.ts";
+import { bootstrapPackages } from "./packages.ts";
 import { installGhosttyTerminfo } from "./terminfo.ts";
 import { tailscaleRepo } from "./tailscale-repo.ts";
 import { journaldUnit, podmanPruneService, podmanPruneTimer } from "./units.ts";
@@ -55,9 +55,9 @@ export const machineBootstrap = restate.workflow({
       const repository = await ctx
         .objectClient(aptRepository, tailscaleRepo.key)
         .apply({ spec: tailscaleRepo.spec });
-      const pkgs = await ctx.objectClient(aptPackages, packages.key).apply({
-        spec: packages.spec,
-      });
+      const pkgs = await ctx
+        .objectClient(aptPackages, bootstrapPackages.key)
+        .apply({ spec: bootstrapPackages.spec });
       const mount = await unit(ctx, persistentMount).apply({});
 
       const configFilesChanged: string[] = [];

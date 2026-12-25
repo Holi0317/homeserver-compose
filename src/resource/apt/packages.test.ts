@@ -8,8 +8,7 @@ interface ScriptCall {
   env?: Record<string, string>;
 }
 
-function fakeContext(missing: string[]) {
-  const state = { missing: [...missing] };
+function fakeContext(...outputs: string[][]) {
   const scripts: ScriptCall[] = [];
   const ctx = {
     key: "athena",
@@ -28,12 +27,11 @@ function fakeContext(missing: string[]) {
             script: input.command.script,
             env: input.shell?.env,
           });
-          if (input.command.script.includes("apt-get install")) {
-            state.missing = [];
-          }
+          const output = outputs[scripts.length - 1];
+          if (!output) throw new Error("Unexpected package command");
           return {
             host: "athena.example",
-            stdout: `${state.missing.join("\n")}\n`,
+            stdout: output.join("\n"),
             stderr: "",
             exitCode: 0,
           };
@@ -68,22 +66,35 @@ it("refresh reports the installed set as converged without apt commands", async 
 it("apply installs only the missing packages and journals their names", async ({
   expect,
 }) => {
-  const { ctx, scripts } = fakeContext(["cifs-utils"]);
+  const { ctx, scripts } = fakeContext(
+    ["podman", "cifs-utils"],
+    ["cifs-utils"],
+    [],
+  );
 
   const result = await routes.object.apply(ctx, { spec });
 
   expect(result).toEqual({ changed: true, installed: ["cifs-utils"] });
-  // probe, install, and the post-apply refresh probe
+  // Probe, locked recheck/install, and post-apply refresh.
   expect(scripts).toHaveLength(3);
-  expect(scripts[1].script).toBe("apt-get install -y -- $PACKAGES");
   expect(scripts[1].env).toEqual({
-    PACKAGES: "cifs-utils",
+    PACKAGES: "podman cifs-utils",
     DEBIAN_FRONTEND: "noninteractive",
   });
 });
 
+it("reports no change when another install satisfied the set while waiting", async ({
+  expect,
+}) => {
+  const { ctx } = fakeContext(["cifs-utils"], [], []);
+
+  const result = await routes.object.apply(ctx, { spec });
+
+  expect(result).toEqual({ changed: false, installed: [] });
+});
+
 it("apply is a no-op when every package is installed", async ({ expect }) => {
-  const { ctx, scripts } = fakeContext([]);
+  const { ctx, scripts } = fakeContext([], []);
 
   const result = await routes.object.apply(ctx, { spec });
 

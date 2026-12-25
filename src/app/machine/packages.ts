@@ -1,21 +1,17 @@
 import type { AptPackagesResource } from "../../resource/apt/packages.ts";
 
-/**
- * Instance port of models/bootstrap/apt-base.yaml — the base package set of
- * the machine, shared by the bootstrap and storage domains (both swamp
- * workflows applied the same model).
- */
-export const packages: AptPackagesResource = {
-  key: "athena",
+export const bootstrapPackages: AptPackagesResource = {
+  key: "athena/bootstrap",
   spec: {
     ssh: "athena",
-    packages: [
-      "podman",
-      "aardvark-dns",
-      "neovim",
-      "ncdu",
-      "tailscale",
-      "cifs-utils",
-    ],
+    packages: ["podman", "aardvark-dns", "neovim", "ncdu", "tailscale"],
+  },
+};
+
+export const storagePackages: AptPackagesResource = {
+  key: "athena/storage",
+  spec: {
+    ssh: "athena",
+    packages: ["cifs-utils"],
   },
 };

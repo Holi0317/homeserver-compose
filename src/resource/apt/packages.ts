@@ -6,7 +6,7 @@ import { sshTarget, type SshTarget } from "../ssh.ts";
  * Apt packages resource kind: converge a set of deb packages as installed on
  * one host. Port of the swamp-era @adam/cfgmgmt/apt model, scoped to the
  * `ensure: present` semantics the repository uses. Object key = the package
- * set identity (convention: the host name it belongs to).
+ * set identity (convention: host name and domain).
  *
  * The missing-package probe is the same check `apply` acts on, so a
  * converged apply installs nothing and runs no apt command at all.
@@ -49,30 +49,43 @@ export interface AptPackagesResource {
   spec: AptPackagesSpec;
 }
 
-/**
- * List the packages of the set that are not installed. The package list
- * travels as an environment value, never as shell source; the journaled
- * result is the missing list, never apt output.
- */
+// Package names travel in the environment, not in shell source.
+const probeMissing = `for p in $PACKAGES; do
+  if ! dpkg-query -W -f='\${Status}' "$p" 2>/dev/null | grep -q 'ok installed'; then
+    echo "$p"
+  fi
+done`;
+
+// Different resource keys on the same host share this lock. Recheck after
+// acquiring it so the result only includes packages this invocation installed.
+const installMissing = `exec 9>/run/homeserver-compose-apt.lock
+flock -x 9
+missing=$(
+${probeMissing}
+)
+if [[ -n $missing ]]; then
+  mapfile -t packages <<< "$missing"
+  apt-get install -y -- "\${packages[@]}" >&2
+  printf '%s\\n' "$missing"
+fi`;
+
+function packageNames(stdout: string): string[] {
+  return stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
 async function missingPackages(
   target: SshTarget,
   packages: string[],
 ): Promise<string[]> {
   const result = await target.exec({
-    command: {
-      script: `for p in $PACKAGES; do
-  if ! dpkg-query -W -f='\${Status}' "$p" 2>/dev/null | grep -q 'ok installed'; then
-    echo "$p"
-  fi
-done`,
-    },
+    command: { script: probeMissing },
     shell: { env: { PACKAGES: packages.join(" ") } },
     timeoutSec: 60,
   });
-  return result.stdout
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
+  return packageNames(result.stdout);
 }
 
 export const aptPackages = defineModel({
@@ -94,10 +107,8 @@ export const aptPackages = defineModel({
       const target = sshTarget(ctx, spec.ssh);
       const missing = await missingPackages(target, spec.packages);
       if (missing.length === 0) return { changed: false, installed: [] };
-      await target.exec({
-        command: {
-          script: `apt-get install -y -- $PACKAGES`,
-        },
+      const result = await target.exec({
+        command: { script: installMissing },
         shell: {
           env: {
             PACKAGES: missing.join(" "),
@@ -106,7 +117,8 @@ export const aptPackages = defineModel({
         },
         timeoutSec: 600,
       });
-      return { changed: true, installed: missing };
+      const installed = packageNames(result.stdout);
+      return { changed: installed.length > 0, installed };
     },
   },
 });

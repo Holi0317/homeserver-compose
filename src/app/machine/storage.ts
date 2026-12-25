@@ -3,7 +3,7 @@ import { aptPackages } from "../../resource/apt/packages.ts";
 import { managedFile } from "../file.ts";
 import { unit } from "../unit.ts";
 import { mediaMount } from "./mounts.ts";
-import { packages } from "./packages.ts";
+import { storagePackages } from "./packages.ts";
 import { storageboxCredentials } from "./storage-credentials.ts";
 
 export type RunInput = Record<string, never>;
@@ -15,7 +15,7 @@ export interface RunSummary {
 }
 
 /**
- * Port of workflows/workflow-machine-storage.yaml: the base package set
+ * Port of workflows/workflow-machine-storage.yaml: the storage package set
  * (cifs-utils), the CIFS credentials file rendered from 1Password, and the
  * Storage Box media mount. The mount apply carries no forced restart
  * (swamp allowRecreate: false parity), so a converged run never touches the
@@ -28,9 +28,9 @@ export const machineStorage = restate.workflow({
       ctx: restate.WorkflowContext,
       _input: RunInput,
     ): Promise<RunSummary> => {
-      const pkgs = await ctx.objectClient(aptPackages, packages.key).apply({
-        spec: packages.spec,
-      });
+      const pkgs = await ctx
+        .objectClient(aptPackages, storagePackages.key)
+        .apply({ spec: storagePackages.spec });
       const credentials = await managedFile(ctx, storageboxCredentials).apply();
       const mount = await unit(ctx, mediaMount).apply({});
 
