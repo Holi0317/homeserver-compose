@@ -2,16 +2,16 @@ import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import type * as z from "zod";
-import { createSshProfileRegistry } from "../config/ssh.ts";
-import { modelRoutes } from "../lib/model.ts";
+import { modelRoutes } from "../../runtime/model.ts";
+import { createSshProfileRegistry } from "./profiles.ts";
 import type {
   LocalProducer,
   RemoteCommand,
   SshProfile,
   SshRunOptions,
   SshTransport,
-} from "../lib/ssh.ts";
-import { createSshModel, type SshExecArgsSchema } from "./ssh.ts";
+} from "./transport.ts";
+import { createSshModel, type SshExecArgsSchema } from "./service.ts";
 
 const FINGERPRINT = `SHA256:${"A".repeat(43)}`;
 

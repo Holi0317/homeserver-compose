@@ -1,7 +1,7 @@
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
-import { modelRoutes } from "../../lib/model.ts";
-import { file, FileSpecSchema } from "../file.ts";
+import { modelRoutes } from "../../runtime/model.ts";
+import { file, FileSpecSchema } from "../file/service.ts";
 import {
   serviceUnitFor,
   systemdUnit,

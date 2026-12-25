@@ -1,7 +1,7 @@
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
-import { file } from "../file.ts";
-import { modelRoutes } from "../../lib/model.ts";
+import { file } from "../file/service.ts";
+import { modelRoutes } from "../../runtime/model.ts";
 import {
   aptRepository,
   listFilePath,

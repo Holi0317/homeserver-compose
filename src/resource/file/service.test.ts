@@ -3,9 +3,9 @@ import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
-import { dashboardHost } from "../app/grafana/dashboard-host.ts";
-import { modelRoutes } from "../lib/model.ts";
-import { file, FileSpecSchema, type FileSpec } from "./file.ts";
+import { dashboardHost } from "../../app/grafana/dashboard-host.ts";
+import { modelRoutes } from "../../runtime/model.ts";
+import { file, FileSpecSchema, type FileSpec } from "./service.ts";
 
 interface WriteCall {
   content: string;
@@ -76,7 +76,7 @@ function fakeContext(
 }
 
 const routes = modelRoutes(file);
-const filesRoot = resolve(import.meta.dirname, "../../files");
+const filesRoot = resolve(import.meta.dirname, "../../../files");
 
 it.for([
   "",

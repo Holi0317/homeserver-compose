@@ -1,6 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
-import type { FileResource } from "../../resource/file.ts";
-import { sshTarget } from "../../resource/ssh.ts";
+import type { FileResource } from "../../resource/file/service.ts";
+import { sshTarget } from "../../resource/ssh/service.ts";
 import { managedFile } from "../file.ts";
 
 const ghosttyTerminfo = {

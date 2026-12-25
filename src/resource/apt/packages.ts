@@ -1,6 +1,6 @@
 import * as z from "zod";
-import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { sshTarget, type SshTarget } from "../ssh.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import { sshTarget, type SshTarget } from "../ssh/service.ts";
 
 /**
  * Apt packages resource kind: converge a set of deb packages as installed on

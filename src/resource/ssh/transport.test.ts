@@ -21,7 +21,7 @@ import {
   pipeIntoSsh,
   writeFile,
   type SshProfile,
-} from "./ssh.ts";
+} from "./transport.ts";
 
 /**
  * The tests run the real runner: the fake SSH server pipes each channel

@@ -13,7 +13,7 @@ import {
   shlexQuote,
   type ScriptShell,
 } from "./runner.ts";
-import type { SshProfile } from "./ssh.ts";
+import type { SshProfile } from "./transport.ts";
 
 const PROFILE: SshProfile = {
   host: "athena",

@@ -4,9 +4,9 @@ import { open, realpath } from "node:fs/promises";
 import { isAbsolute, join, relative, resolve, sep, win32 } from "node:path";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import type { ModelContext } from "./model.ts";
+import type { ModelContext } from "../../runtime/model.ts";
 
-const FILES_ROOT = resolve(import.meta.dirname, "../../files");
+const FILES_ROOT = resolve(import.meta.dirname, "../../../files");
 
 /** A portable path to a checked-in file under the repository's files/ root. */
 export const RepoFilePathSchema = z

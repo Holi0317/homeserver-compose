@@ -1,7 +1,7 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { SecretRefSchema, withSecret } from "../../lib/secrets.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import { SecretRefSchema, withSecret } from "../../secrets/store.ts";
 import {
   aclSetUserDirectives,
   type AclUser,

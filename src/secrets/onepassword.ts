@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import type { SecretStore } from "./secrets.ts";
+import type { SecretStore } from "./store.ts";
 
 const VAULT = "homelab";
 const TIMEOUT_MS = 60_000;

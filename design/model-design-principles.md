@@ -6,7 +6,7 @@ A **workflow** coordinates resources to deploy an application or a machine.
 
 Model definitions live in `src/resource/`, instance declarations and workflows
 in `src/app/`. Register each Restate service in `src/worker.ts`. The shared
-model API is [`defineModel`](../src/lib/model.ts).
+model API is [`defineModel`](../src/runtime/model.ts).
 
 This guide describes the **target contract** for model authors. Today the
 wrapper provides snapshots and kind-specific destroy handlers. Managed claims,
@@ -303,7 +303,7 @@ this query to decide what a workflow may delete.
 ### Safe persistence and replay
 
 Object KV is retained indefinitely. Require `snapshotSpec` to project only
-safe fields. For example, [`File`](../src/resource/file.ts) retains a content
+safe fields. For example, [`File`](../src/resource/file/service.ts) retains a content
 digest rather than the content. Use `snapshotApplyResult` for sensitive result
 fields and `snapshotError` to sanitize diagnostics. Keep credentials and raw
 secret-bearing content out of observations, logs and errors as well.

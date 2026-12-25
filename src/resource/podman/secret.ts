@@ -1,8 +1,8 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { SecretRefSchema, verifySecretRef } from "../../lib/secrets.ts";
-import { sshTarget } from "../ssh.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import { SecretRefSchema, verifySecretRef } from "../../secrets/store.ts";
+import { sshTarget } from "../ssh/service.ts";
 
 /**
  * Podman secret resource kind. Port of the swamp-era

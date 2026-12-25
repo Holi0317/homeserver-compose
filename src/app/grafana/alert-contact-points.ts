@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 
 /** Port of models/apps/grafana/alert-contact-points.yaml. Stays on the
  * {{secret:}} file path (lab-27i sanctioned fallback): grafana's

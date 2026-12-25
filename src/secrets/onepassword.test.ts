@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { onePassword } from "./onepassword.ts";
-import { SecretRefSchema } from "./secrets.ts";
+import { SecretRefSchema } from "./store.ts";
 
 type CliError = Error & { code?: string | number; killed?: boolean };
 const { execFile } = vi.hoisted(() => ({

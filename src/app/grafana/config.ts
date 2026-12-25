@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 
 /** Port of models/apps/grafana/config.yaml, bound to the observed OIDC client. */
 export function config(clientId: string): FileResource {

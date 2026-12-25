@@ -1,6 +1,6 @@
 import * as restate from "@restatedev/restate-sdk";
 import { caddyConfig } from "../../resource/caddy/config.ts";
-import { file } from "../../resource/file.ts";
+import { file } from "../../resource/file/service.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
 import { unit } from "../unit.ts";
 import { cloudflareSecret } from "./cloudflare-secret.ts";

@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 import type { SystemdUnitResource } from "../../resource/systemd/unit.ts";
 
 /**

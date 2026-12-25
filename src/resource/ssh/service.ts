@@ -1,12 +1,12 @@
 import * as restate from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../lib/model.ts";
+import { defineModel } from "../../runtime/model.ts";
 import {
-  resolveSecretTemplate,
   SecretRefSchema,
   secretStore,
   type SecretStore,
-} from "../lib/secrets.ts";
+} from "../../secrets/store.ts";
+import { resolveSecretTemplate } from "../../template/render.ts";
 import {
   assertOk,
   nodeSshTransport,
@@ -15,8 +15,8 @@ import {
   type SshProfile,
   type SshRunOptions,
   type SshTransport,
-} from "../lib/ssh.ts";
-import { sshProfileRegistry, type SshProfileRegistry } from "../config/ssh.ts";
+} from "./transport.ts";
+import { sshProfileRegistry, type SshProfileRegistry } from "./profiles.ts";
 
 /**
  * SSH transport model.
@@ -270,7 +270,9 @@ export function createSshModel(
               transport.pipe(profile, prefix, args.command, runOptions(args));
             if ("argv" in input) return await pipe(input);
             if ("text" in input && input.secretReferences === undefined) {
-              const text = await resolveSecretTemplate(input.text, {});
+              const text = await resolveSecretTemplate(input.text, {}, (ref) =>
+                secrets.resolve(ref),
+              );
               return await pipe({ text });
             }
 

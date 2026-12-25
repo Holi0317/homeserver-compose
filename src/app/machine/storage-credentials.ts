@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 
 /**
  * Instance port of models/node/storagebox-credentials.yaml — the CIFS

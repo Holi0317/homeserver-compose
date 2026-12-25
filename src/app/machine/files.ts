@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 
 /**
  * Instance ports of the five @adam/cfgmgmt/file bootstrap models. Content,

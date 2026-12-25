@@ -1,7 +1,11 @@
 import { createHash } from "node:crypto";
 import * as z from "zod";
-import type { ExclusiveHandlerContext } from "../../lib/model.ts";
-import { sshTarget, type SshExecResult, type SshTarget } from "../ssh.ts";
+import type { ExclusiveHandlerContext } from "../../runtime/model.ts";
+import {
+  sshTarget,
+  type SshExecResult,
+  type SshTarget,
+} from "../ssh/service.ts";
 
 /**
  * Valkey ACL plumbing, ported from the swamp-era

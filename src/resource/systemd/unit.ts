@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { SecretRefSchema } from "../../lib/secrets.ts";
-import { sshTarget, type SshTarget } from "../ssh.ts";
-import { file } from "../file.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import { SecretRefSchema } from "../../secrets/store.ts";
+import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { file } from "../file/service.ts";
 
 /**
  * Systemd unit resource kind: converge a unit file and manage its service.

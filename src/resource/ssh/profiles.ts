@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import * as yaml from "yaml";
 import * as z from "zod";
-import { SshProfileSchema, type SshProfile } from "../lib/ssh.ts";
+import { SshProfileSchema, type SshProfile } from "./transport.ts";
 
 /**
  * Registry of the configured SSH connection profiles.
@@ -41,7 +41,7 @@ export interface SshProfileRegistry {
 
 /** Path of the configuration file shipped with the repository. */
 export const DEFAULT_SSH_CONFIG_PATH = fileURLToPath(
-  new URL("../../config/ssh.yaml", import.meta.url),
+  new URL("../../../config/ssh.yaml", import.meta.url),
 );
 
 /** Build a registry from a configuration; the profiles are validated here. */

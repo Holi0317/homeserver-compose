@@ -1,4 +1,4 @@
-import type { FileResource } from "../../resource/file.ts";
+import type { FileResource } from "../../resource/file/service.ts";
 
 /** Port of models/apps/grafana/dashboard-host.yaml (copy_file). */
 export const dashboardHost: FileResource = {

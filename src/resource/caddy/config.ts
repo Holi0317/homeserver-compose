@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../../lib/model.ts";
-import { sshTarget } from "../ssh.ts";
-import { file } from "../file.ts";
+import { defineModel } from "../../runtime/model.ts";
+import { sshTarget } from "../ssh/service.ts";
+import { file } from "../file/service.ts";
 import {
   ConfigGlobalArgumentsSchema,
   InventorySchema,

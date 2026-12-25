@@ -38,11 +38,11 @@ Stack and decisions (POC = `lab-vwd.1`):
   - `restate`: `restate-server --base-dir .restate`
   - `worker`: `tsx watch src/worker.ts`, HTTP/2 (h2c) service endpoint on 9080
   - restate ingress :8080, admin + web UI :9070.
-- **SSH transport**: the `Ssh` model (`src/resource/ssh.ts`) owns the
+- **SSH transport**: the `Ssh` model (`src/resource/ssh/service.ts`) owns the
   transport. Connection profiles are deployment configuration in
   `config/ssh.yaml` (host, port, user, pinned ED25519 host key, connection
   window); a resource spec selects one with `ssh` (default: the configured
-  `defaultProfile`). `src/lib/ssh.ts` is the transport implementation behind
+  `defaultProfile`). `src/resource/ssh/transport.ts` is the transport implementation behind
   the model: it reuses the selected SSH connection, pins the host key, and
   stages file content over SFTP before a remote `mv`/`chmod`. The connection
   establishment is limited by `connectTimeoutSec` (default 30s), independently
@@ -77,14 +77,16 @@ Stack and decisions (POC = `lab-vwd.1`):
   shared `status` handler reads this `resource/current` snapshot without
   remote I/O, and successful destroy removes it. Resource-specific KV remains
   under the owning model.
-- **Activities and gates**: `src/resource/ssh.ts` is the SSH model; the
+- **Activities and gates**: `src/resource/ssh/service.ts` is the SSH model; the
   remote operations of the `Ssh` model run inside its own `ctx.run`, so every
   remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
-  `src/lib/human-gate.ts` pairs durable promise wait/resolve calls.
+  `src/runtime/human-gate.ts` pairs durable promise wait/resolve calls.
 - **Secrets**: resource `secretRef` fields and template maps use logical names
   such as `valkey.admin-password`. The worker's 1Password adapter resolves them
   from the `password` field of the matching item in the `homelab` vault.
   Resolve inside the consuming activity; never return plaintext from `ctx.run`.
+  `src/template/` renders placeholders using bindings and a resolver supplied
+  by the caller; `src/secrets/` owns logical references and provider access.
   For container-consumed credentials the preferred mechanism is a
   `PodmanSecret` resource plus a quadlet `Secret=` directive (caddy is the
   reference: `src/app/caddy/cloudflare-secret.ts` + `container.ts`). Apply is

@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import * as z from "zod";
-import type { RemoteCommand, ShellSpec, SshProfile } from "./ssh.ts";
+import type { RemoteCommand, ShellSpec, SshProfile } from "./transport.ts";
 
 /**
  * The remote runner: the execution substrate the transport installs on every
@@ -62,7 +62,7 @@ export function interpreterArgv(shell: ScriptShell | undefined): string[] {
 
 /** The runner source as shipped in this repository. */
 export const RUNNER_SOURCE_PATH = fileURLToPath(
-  new URL("../../runner/offswamp_runner.py", import.meta.url),
+  new URL("../../../runner/offswamp_runner.py", import.meta.url),
 );
 
 let cachedRunnerBytes: Buffer | undefined;

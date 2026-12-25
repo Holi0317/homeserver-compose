@@ -6,7 +6,7 @@ This document defines the stable remote transport boundary for the Restate
 stack. It is the permanent transport architecture and must not become a
 checklist of temporary migration work.
 
-The `Ssh` model (`src/resource/ssh.ts`) is the single transport owner. The
+The `Ssh` model (`src/resource/ssh/service.ts`) is the single transport owner. The
 rule it enforces: the transport is a model, and domain models bind to it by
 reference instead of opening connections themselves.
 
@@ -24,7 +24,7 @@ model method
   -> `sshTarget(ctx, spec.ssh)`
   -> `ctx.objectClient(ssh, profile)`
   -> `Ssh` model
-  -> ssh2 transport (`src/lib/ssh.ts`)
+  -> ssh2 transport (`src/resource/ssh/transport.ts`)
   -> remote host
 ```
 

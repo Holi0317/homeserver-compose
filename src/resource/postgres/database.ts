@@ -1,6 +1,6 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel } from "../../lib/model.ts";
+import { defineModel } from "../../runtime/model.ts";
 import {
   execPsql,
   parsePgBoolean,

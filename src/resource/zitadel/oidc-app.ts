@@ -1,6 +1,6 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import { defineModel, modelErrorMessage } from "../../lib/model.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import {
   ZitadelApiError,
   ZitadelTargetSchema,

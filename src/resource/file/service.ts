@@ -5,10 +5,11 @@ import {
   defineModel,
   modelErrorMessage,
   type ModelContext,
-} from "../lib/model.ts";
-import { readRepoFile, RepoFilePathSchema } from "../lib/repo-file.ts";
-import { SecretRefSchema, withResolvedSecretContent } from "../lib/secrets.ts";
-import { sshTarget, type SshTarget } from "./ssh.ts";
+} from "../../runtime/model.ts";
+import { SecretRefSchema, secretStore } from "../../secrets/store.ts";
+import { resolveSecretTemplate } from "../../template/render.ts";
+import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { readRepoFile, RepoFilePathSchema } from "./repo-file.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
  * swamp remote-ssh uploadFile activity. Object key = remote path.
@@ -88,7 +89,13 @@ async function desiredDigest(
   references: FileMetadata["secretReferences"],
 ): Promise<string> {
   if (references === undefined) return sha256(content);
-  return await withResolvedSecretContent(ctx, content, references, sha256);
+  return await ctx.run("resolve-secret-content", async () =>
+    sha256(
+      await resolveSecretTemplate(content, references, (ref) =>
+        secretStore.resolve(ref),
+      ),
+    ),
+  );
 }
 
 async function remoteDigest(

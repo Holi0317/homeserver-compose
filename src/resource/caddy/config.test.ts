@@ -1,7 +1,7 @@
 import type * as restate from "@restatedev/restate-sdk";
 import { it } from "vitest";
-import { modelRoutes } from "../../lib/model.ts";
-import { file } from "../file.ts";
+import { modelRoutes } from "../../runtime/model.ts";
+import { file } from "../file/service.ts";
 import {
   caddyConfig,
   type CaddyConfigSpec,

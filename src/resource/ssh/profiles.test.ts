@@ -6,7 +6,7 @@ import {
   createSshProfileRegistry,
   loadSshConfig,
   loadSshProfileRegistry,
-} from "./ssh.ts";
+} from "./profiles.ts";
 
 const validConfig = `
 defaultProfile: athena

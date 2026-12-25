@@ -1,6 +1,10 @@
 import * as z from "zod";
-import type { ExclusiveHandlerContext } from "../../lib/model.ts";
-import { sshTarget, type SshExecResult, type SshTarget } from "../ssh.ts";
+import type { ExclusiveHandlerContext } from "../../runtime/model.ts";
+import {
+  sshTarget,
+  type SshExecResult,
+  type SshTarget,
+} from "../ssh/service.ts";
 
 export const PostgresTargetSpecSchema = z.strictObject({
   /** Name of the SSH connection profile. */
