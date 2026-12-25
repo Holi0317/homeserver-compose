@@ -266,7 +266,7 @@ export const zitadelOidcApp = defineModel({
   name: "ZitadelOidcApp",
   spec: ZitadelOidcAppSpecSchema,
   snapshotSpec: (spec) => ({ ...spec }),
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.opReference]),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<ZitadelOidcAppRefreshResult> =>

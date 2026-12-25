@@ -68,7 +68,7 @@ async function hmac(key: ArrayBuffer, label: string): Promise<ArrayBuffer> {
 
 /**
  * Compute the non-plaintext verifier stored by PostgreSQL in pg_authid.
- * Callers must invoke this inside withOpSecret so the password never leaves
+ * Callers must invoke this inside withSecret so the password never leaves
  * the consuming activity; the returned verifier may safely be journaled.
  */
 export async function scramSha256Verifier(

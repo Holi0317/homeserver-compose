@@ -1,7 +1,7 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { withOpSecret } from "../../lib/secrets.ts";
+import { SecretRefSchema, withSecret } from "../../lib/secrets.ts";
 import {
   execPsql,
   parsePgBoolean,
@@ -32,8 +32,8 @@ export const PostgresRoleSpecSchema = z.strictObject({
   replication: z.boolean().optional(),
   bypassRls: z.boolean().optional(),
   connectionLimit: z.number().int().min(-1).optional(),
-  /** 1Password reference; its resolved value is never journaled. */
-  passwordOpReference: z.string().min(1).optional(),
+  /** Logical reference for the role's password. */
+  secretRef: SecretRefSchema.optional(),
 });
 
 export type PostgresRoleSpec = z.input<typeof PostgresRoleSpecSchema>;
@@ -183,8 +183,8 @@ async function roleSql(
     if (verifier !== undefined) clauses.push(`PASSWORD ${pgLiteral(verifier)}`);
     return `${creating ? "CREATE ROLE" : "ALTER ROLE"} ${pgIdent(spec.roleName)} WITH ${clauses.join(" ")};`;
   };
-  if (spec.passwordOpReference === undefined) return build();
-  return await withOpSecret(ctx, spec.passwordOpReference, async (password) =>
+  if (spec.secretRef === undefined) return build();
+  return await withSecret(ctx, spec.secretRef, async (password) =>
     build(await scramSha256Verifier(password)),
   );
 }
@@ -193,8 +193,7 @@ export const postgresRole = defineModel({
   name: "PostgresRole",
   spec: PostgresRoleSpecSchema,
   snapshotSpec: (spec) => ({ ...spec }),
-  snapshotError: (error, spec) =>
-    modelErrorMessage(error, [spec.passwordOpReference]),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<PostgresRoleRefreshResult> => {
@@ -210,8 +209,8 @@ export const postgresRole = defineModel({
     handler: async ({ ctx, spec }): Promise<PostgresRoleApplyResult> => {
       const before = await inspectRole(ctx, spec);
       // A password cannot be compared without exposing it. Re-apply its
-      // verifier each time so a rotated 1Password value is converged.
-      const passwordChanged = spec.passwordOpReference !== undefined;
+      // verifier each time so a rotated value is converged.
+      const passwordChanged = spec.secretRef !== undefined;
       if (before === null || !roleMatches(spec, before) || passwordChanged) {
         await execPsql(
           ctx,

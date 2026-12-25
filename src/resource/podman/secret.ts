@@ -1,7 +1,7 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { verifyOpReference } from "../../lib/secrets.ts";
+import { SecretRefSchema, verifySecretRef } from "../../lib/secrets.ts";
 import { sshTarget } from "../ssh.ts";
 
 /**
@@ -9,16 +9,14 @@ import { sshTarget } from "../ssh.ts";
  * @holi0317/podman/secret convergence. Object key = secret name on the
  * remote host.
  *
- * Secret rule (design decision 2026-10-12): the op CLI lookup lives inside
- * the step that consumes the value, and the value must never appear in a
- * ctx.run output — only the secret id is journaled.
+ * The lookup lives inside the SSH activity that consumes the value. Only
+ * the Podman secret ID, never the resolved value, is returned.
  */
 
-const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from 1Password
+const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from the store
 
 export const PodmanSecretSpecSchema = z.strictObject({
-  /** 1Password reference resolved locally on the laptop via `op read`. */
-  opReference: z.string().min(1),
+  secretRef: SecretRefSchema,
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
   preventDestroy: z.boolean().optional(),
@@ -43,13 +41,13 @@ export interface PodmanSecretResource {
 export const podmanSecret = defineModel({
   name: "PodmanSecret",
   spec: PodmanSecretSpecSchema,
-  // Only the 1Password reference is stored; its resolved value never is.
+  // Only the logical reference is stored; its resolved value never is.
   snapshotSpec: (spec) => ({ ...spec }),
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.opReference]),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretRefreshResult> => {
-      await verifyOpReference(ctx, spec.opReference);
+      await verifySecretRef(ctx, spec.secretRef);
       const target = sshTarget(ctx, spec.ssh);
       const inspected = await target.exec({
         command: ["podman", "secret", "inspect", "--", key],
@@ -68,22 +66,19 @@ export const podmanSecret = defineModel({
 
   apply: {
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretApplyResult> => {
-      await verifyOpReference(ctx, spec.opReference);
       const target = sshTarget(ctx, spec.ssh);
 
-      // Keep op's value in the pipe; only Podman's non-secret ID is returned.
+      // Resolve and pipe inside the SSH activity.
       const secretId = await target.pipeExec({
         localPrefix: {
-          argv: ["op", "read", "--", spec.opReference],
+          secretRef: spec.secretRef,
           stripNewlines: true,
         },
         command: ["podman", "secret", "create", "--replace", key, "-"],
         timeoutSec: 120,
       });
       if (secretId.exitCode !== 0 || secretId.stdout.trim() === "") {
-        throw new Error(
-          `podman secret create --replace failed: ${secretId.stderr.trim()}`,
-        );
+        throw new Error("podman secret create --replace returned no secret ID");
       }
       return { secretId: secretId.stdout.trim() };
     },

@@ -7,7 +7,7 @@ import {
   type ModelContext,
 } from "../lib/model.ts";
 import { readRepoFile, RepoFilePathSchema } from "../lib/repo-file.ts";
-import { withResolvedSecretContent } from "../lib/secrets.ts";
+import { SecretRefSchema, withResolvedSecretContent } from "../lib/secrets.ts";
 import { sshTarget, type SshTarget } from "./ssh.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
@@ -19,8 +19,8 @@ import { sshTarget, type SshTarget } from "./ssh.ts";
 const PREVENT_DESTROY_DEFAULT = false;
 
 const fileMetadataSchema = z.strictObject({
-  /** 1Password references keyed by secret placeholder name. */
-  secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
+  /** Logical references keyed by secret placeholder name. */
+  secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
   mode: z

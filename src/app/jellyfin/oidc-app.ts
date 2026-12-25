@@ -12,7 +12,7 @@ export const oidcApp: ZitadelOidcAppResource = {
   key: "jellyfin.oidc-app",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    opReference: "op://homelab/zitadel.admin-service-key/password",
+    secretRef: "zitadel.admin-service-key",
     project: "Jellyfin",
     name: "jellyfin",
     appType: "web",

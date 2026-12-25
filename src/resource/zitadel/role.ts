@@ -67,7 +67,7 @@ export const zitadelRole = defineModel({
   name: "ZitadelRole",
   spec: ZitadelRoleSpecSchema,
   snapshotSpec: (spec) => ({ ...spec }),
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.opReference]),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<ZitadelRoleRefreshResult> =>

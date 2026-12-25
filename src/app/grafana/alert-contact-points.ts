@@ -12,8 +12,8 @@ export const alertContactPoints: FileResource = {
     group: "65534",
     mode: "0600",
     secretReferences: {
-      telegramBotToken: "op://homelab/telegram.bot-token/password",
-      telegramChatId: "op://homelab/telegram.chat-id/password",
+      telegramBotToken: "telegram.bot-token",
+      telegramChatId: "telegram.chat-id",
     },
     content: `apiVersion: 1
 

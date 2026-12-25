@@ -5,7 +5,7 @@ export const viewerRole: ZitadelRoleResource = {
   key: "grafana.role.viewer",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    opReference: "op://homelab/zitadel.admin-service-key/password",
+    secretRef: "zitadel.admin-service-key",
     project: "Grafana",
     key: "viewer",
     displayName: "Grafana Viewer",

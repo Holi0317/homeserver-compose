@@ -13,6 +13,6 @@ export const role: PostgresRoleResource = {
     roleName: "postgres",
     login: true,
     superuser: true,
-    passwordOpReference: "op://homelab/postgres.superuser/password",
+    secretRef: "postgres.superuser",
   },
 };

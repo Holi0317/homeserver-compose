@@ -11,6 +11,6 @@ export const cloudflareSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    opReference: "op://homelab/cloudflare.api-token/password",
+    secretRef: "cloudflare.api-token",
   },
 };

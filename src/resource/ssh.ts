@@ -1,10 +1,16 @@
 import * as restate from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../lib/model.ts";
-import { resolveSecretTemplate } from "../lib/secrets.ts";
+import {
+  resolveSecretTemplate,
+  SecretRefSchema,
+  secretStore,
+  type SecretStore,
+} from "../lib/secrets.ts";
 import {
   assertOk,
   nodeSshTransport,
+  type LocalProducer,
   type ShellSpec,
   type SshProfile,
   type SshRunOptions,
@@ -80,7 +86,7 @@ export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
 export const SshPipeArgsSchema = SshExecArgsSchema.extend({
-  /** Local argv producer or literal stdin, optionally secret-bearing. */
+  /** Local producer, logical secret reference, or optionally templated text. */
   localPrefix: z.union([
     z.strictObject({
       argv: z
@@ -90,11 +96,13 @@ export const SshPipeArgsSchema = SshExecArgsSchema.extend({
       stripNewlines: z.boolean().optional(),
     }),
     z.strictObject({
+      secretRef: SecretRefSchema,
+      stripNewlines: z.boolean().optional(),
+    }),
+    z.strictObject({
       text: z.string(),
-      /** 1Password references for {{secret:name}} placeholders in text. */
-      secretReferences: z
-        .record(z.string().min(1), z.string().min(1))
-        .optional(),
+      /** Logical references for {{secret:name}} placeholders in text. */
+      secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
     }),
   ]),
 });
@@ -107,8 +115,8 @@ export const SshWriteFileArgsSchema = z.strictObject({
   path: z.string().min(1),
   /** File content, written as UTF-8; may contain {{secret:name}} placeholders. */
   content: z.string(),
-  /** 1Password references keyed by secret placeholder name. */
-  secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
+  /** Logical references keyed by secret placeholder name. */
+  secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
   /** Octal file mode applied after the content is in place, e.g. `0644`. */
   mode: z
     .string()
@@ -165,6 +173,7 @@ export interface SshTarget {
 export function createSshModel(
   transport: SshTransport,
   registry: SshProfileRegistry,
+  secrets: SecretStore = secretStore,
 ) {
   /**
    * Resolve the profile named by the spec.
@@ -256,21 +265,46 @@ export function createSshModel(
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
           const profile = await resolveProfile(ctx, spec.profile);
           const result = await ctx.run("pipe-exec", async () => {
-            const prefix =
-              "argv" in args.localPrefix
-                ? args.localPrefix
-                : {
-                    text: await resolveSecretTemplate(
-                      args.localPrefix.text,
-                      args.localPrefix.secretReferences ?? {},
-                    ),
-                  };
-            return transport.pipe(
-              profile,
-              prefix,
-              args.command,
-              runOptions(args),
-            );
+            const input = args.localPrefix;
+            const pipe = (prefix: LocalProducer) =>
+              transport.pipe(profile, prefix, args.command, runOptions(args));
+            if ("argv" in input) return await pipe(input);
+            if ("text" in input && input.secretReferences === undefined) {
+              const text = await resolveSecretTemplate(input.text, {});
+              return await pipe({ text });
+            }
+
+            const resolved = new Set<string>();
+            const resolve = async (ref: string) => {
+              const value = await secrets.resolve(ref);
+              if (value !== "") resolved.add(value);
+              return value;
+            };
+            let text: string;
+            if ("secretRef" in input) {
+              text = await resolve(input.secretRef);
+              if (input.stripNewlines) {
+                text = text.replace(/[\r\n]/g, "");
+                if (text !== "") resolved.add(text);
+              }
+            } else {
+              text = await resolveSecretTemplate(
+                input.text,
+                input.secretReferences ?? {},
+                resolve,
+              );
+            }
+
+            try {
+              const { exitCode, stdout } = await pipe({ text });
+              let safeOutput = exitCode === 0 ? stdout : "";
+              for (const value of resolved) {
+                safeOutput = safeOutput.replaceAll(value, "[redacted]");
+              }
+              return { exitCode, stdout: safeOutput, stderr: "" };
+            } catch {
+              throw new Error("Secret-bearing SSH command failed");
+            }
           });
           assertOk(
             Array.isArray(args.command) ? args.command[0] : "script",
@@ -290,13 +324,27 @@ export function createSshModel(
             const content = await resolveSecretTemplate(
               args.content,
               args.secretReferences ?? {},
+              (ref) => secrets.resolve(ref),
             );
-            await transport.writeFile(profile, args.path, content, {
+            const options = {
               mode: args.mode,
               owner: args.owner,
               group: args.group,
               timeoutSec: args.timeoutSec,
-            });
+            };
+            if (args.secretReferences === undefined) {
+              return await transport.writeFile(
+                profile,
+                args.path,
+                content,
+                options,
+              );
+            }
+            try {
+              await transport.writeFile(profile, args.path, content, options);
+            } catch {
+              throw new Error("Secret-bearing SSH file write failed");
+            }
           });
         },
       },

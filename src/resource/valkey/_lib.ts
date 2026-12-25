@@ -170,7 +170,7 @@ export async function execAcl(
     ssh?: string;
     timeoutSeconds?: number;
     containerName?: string;
-    adminPasswordOpReference: string;
+    adminSecretRef: string;
   },
   args: string[],
 ): Promise<SshExecResult> {
@@ -191,7 +191,7 @@ export async function execAcl(
   const result = await ssh.pipeExec({
     localPrefix: {
       text: "{{secret:adminPassword}}",
-      secretReferences: { adminPassword: target.adminPasswordOpReference },
+      secretReferences: { adminPassword: target.adminSecretRef },
     },
     command: { script },
     timeoutSec: target.timeoutSeconds ?? 120,

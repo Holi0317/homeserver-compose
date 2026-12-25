@@ -63,7 +63,7 @@ Options=rw,seal,mfsymlinks,noserverino,cache=loose,actimeo=30,iocharset=utf8,cre
 WantedBy=local-fs.target
 `,
     secretReferences: {
-      storageboxUser: "op://homelab/hetzner.storagebox.user/password",
+      storageboxUser: "hetzner.storagebox.user",
     },
   },
 };

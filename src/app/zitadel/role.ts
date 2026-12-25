@@ -13,6 +13,6 @@ export const role: PostgresRoleResource = {
     roleName: "zitadel",
     login: true,
     inherit: false,
-    passwordOpReference: "op://homelab/postgres.zitadel.password/password",
+    secretRef: "postgres.zitadel.password",
   },
 };

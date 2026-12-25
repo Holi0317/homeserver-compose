@@ -81,8 +81,10 @@ Stack and decisions (POC = `lab-vwd.1`):
   remote operations of the `Ssh` model run inside its own `ctx.run`, so every
   remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
   `src/lib/human-gate.ts` pairs durable promise wait/resolve calls.
-- **Secrets**: `op read` values are streamed into their consuming activity.
-  Never return secret values from `ctx.run`; journal only non-secret results.
+- **Secrets**: resource `secretRef` fields and template maps use logical names
+  such as `valkey.admin-password`. The worker's 1Password adapter resolves them
+  from the `password` field of the matching item in the `homelab` vault.
+  Resolve inside the consuming activity; never return plaintext from `ctx.run`.
   For container-consumed credentials the preferred mechanism is a
   `PodmanSecret` resource plus a quadlet `Secret=` directive (caddy is the
   reference: `src/app/caddy/cloudflare-secret.ts` + `container.ts`). Apply is

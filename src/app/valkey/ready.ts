@@ -14,7 +14,7 @@ export const ready: SystemdUnitResource = {
     state: "running",
     preventDestroy: true,
     secretReferences: {
-      adminPassword: "op://homelab/valkey.admin-password/password",
+      adminPassword: "valkey.admin-password",
     },
     content: `[Unit]
 Description=Valkey readiness check

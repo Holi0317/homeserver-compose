@@ -13,7 +13,7 @@ export const oidcSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    opReference:
-      "op://homelab/holi0317-zitadel-oidc-app-c2306758-6382-479a-a427-46e57eca51b7-apply-credential-credential-clientSecret/password",
+    secretRef:
+      "holi0317-zitadel-oidc-app-c2306758-6382-479a-a427-46e57eca51b7-apply-credential-credential-clientSecret",
   },
 };

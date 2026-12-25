@@ -8,6 +8,6 @@ export const role: PostgresRoleResource = {
     roleName: "grafana",
     login: true,
     inherit: false,
-    passwordOpReference: "op://homelab/grafana.db-password/password",
+    secretRef: "grafana.db-password",
   },
 };

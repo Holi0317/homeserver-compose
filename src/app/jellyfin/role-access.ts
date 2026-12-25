@@ -5,7 +5,7 @@ export const accessRole: ZitadelRoleResource = {
   key: "jellyfin.role.access",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    opReference: "op://homelab/zitadel.admin-service-key/password",
+    secretRef: "zitadel.admin-service-key",
     project: "Jellyfin",
     key: "access",
     displayName: "Jellyfin Access",

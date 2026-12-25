@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
+import { SecretRefSchema } from "../../lib/secrets.ts";
 import { sshTarget, type SshTarget } from "../ssh.ts";
 import { file } from "../file.ts";
 
@@ -33,8 +34,8 @@ const QUADLET_EXTENSIONS: Record<string, true> = {
 export const SystemdUnitSpecSchema = z.strictObject({
   /** Full unit content, optionally containing {{secret:name}} placeholders. */
   content: z.string().optional(),
-  /** 1Password references keyed by secret placeholder name. */
-  secretReferences: z.record(z.string().min(1), z.string().min(1)).optional(),
+  /** Logical references keyed by secret placeholder name. */
+  secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
   /** systemctl target; default derives from the key per generator mapping. */

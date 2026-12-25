@@ -65,7 +65,7 @@ export const zitadelGrant = defineModel({
   name: "ZitadelGrant",
   spec: ZitadelGrantSpecSchema,
   snapshotSpec: (spec) => ({ ...spec }),
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.opReference]),
+  snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<ZitadelGrantRefreshResult> =>

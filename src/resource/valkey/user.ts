@@ -1,7 +1,7 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../lib/model.ts";
-import { withOpSecret } from "../../lib/secrets.ts";
+import { SecretRefSchema, withSecret } from "../../lib/secrets.ts";
 import {
   aclSetUserDirectives,
   type AclUser,
@@ -15,7 +15,7 @@ import {
  * Valkey ACL user resource kind: converge one ACL user of the shared Valkey
  * instance (port of the swamp-era @holi0317/valkey/user model).
  *
- * The desired password and the admin credential are 1Password references.
+ * The desired password and the admin credential are logical references.
  * Both are resolved inside activities; only their SHA-256 hashes cross the
  * journal, matching what `ACL LIST` itself reports. Drift is converged with
  * `ACL SETUSER` and persisted with `ACL SAVE`.
@@ -66,10 +66,10 @@ export const ValkeyUserSpecSchema = z.strictObject({
     .describe(
       "Logical database (0-15) this consumer uses. A declared allocation recorded in state for application wiring; the server cannot pin a user to a database.",
     ),
-  /** 1Password reference; its resolved value is never journaled. */
-  passwordOpReference: z.string().min(1).optional(),
-  /** 1Password reference for the management credential. */
-  adminPasswordOpReference: z.string().min(1),
+  /** Logical reference for this user's password. */
+  secretRef: SecretRefSchema.optional(),
+  /** Logical reference for the management credential. */
+  adminSecretRef: SecretRefSchema,
 });
 
 export type ValkeyUserSpec = z.input<typeof ValkeyUserSpecSchema>;
@@ -120,9 +120,9 @@ async function desiredUser(
   return {
     on: spec.enabled,
     passwordHash:
-      spec.passwordOpReference === undefined
+      spec.secretRef === undefined
         ? null
-        : await withOpSecret(ctx, spec.passwordOpReference, async (password) =>
+        : await withSecret(ctx, spec.secretRef, async (password) =>
             sha256Hex(password),
           ),
     keys: spec.keyPatterns,
@@ -171,10 +171,7 @@ export const valkeyUser = defineModel({
   spec: ValkeyUserSpecSchema,
   snapshotSpec: (spec) => ({ ...spec }),
   snapshotError: (error, spec) =>
-    modelErrorMessage(error, [
-      spec.passwordOpReference,
-      spec.adminPasswordOpReference,
-    ]),
+    modelErrorMessage(error, [spec.secretRef, spec.adminSecretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<ValkeyUserRefreshResult> => {

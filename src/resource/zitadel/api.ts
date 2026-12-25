@@ -1,15 +1,15 @@
 import { createPrivateKey, sign } from "node:crypto";
 import * as z from "zod";
 import type { ModelContext } from "../../lib/model.ts";
-import { withOpSecret } from "../../lib/secrets.ts";
+import { SecretRefSchema, withSecret } from "../../lib/secrets.ts";
 
 const DEFAULT_TOKEN_SCOPE =
   "openid profile urn:zitadel:iam:org:project:id:zitadel:aud";
 
-/** Shared connection settings. Only the 1Password reference is journaled. */
+/** Shared connection settings. Only the logical reference is journaled. */
 export const ZitadelTargetSchema = z.strictObject({
   apiUrl: z.string().min(1),
-  opReference: z.string().min(1),
+  secretRef: SecretRefSchema,
   orgId: z.string().min(1).optional(),
   httpTimeoutMs: z.number().int().positive().default(30000),
   tokenScope: z.string().min(1).default(DEFAULT_TOKEN_SCOPE),
@@ -178,7 +178,7 @@ export async function withZitadelApi<T>(
   target: ZitadelTarget,
   consume: (api: ZitadelApi) => Promise<T>,
 ): Promise<T> {
-  return await withOpSecret(ctx, target.opReference, async (rawKey) => {
+  return await withSecret(ctx, target.secretRef, async (rawKey) => {
     const key = parseMachineKey(rawKey);
     let tokenPromise: Promise<string> | undefined;
     const getToken = () => (tokenPromise ??= accessToken(target, key));

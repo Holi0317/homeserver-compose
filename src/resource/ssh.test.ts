@@ -84,11 +84,21 @@ function testRegistry() {
 }
 
 /** Minimal object context: the model needs the key and `run`. */
-function fakeContext(key: string): restate.ObjectContext {
+function fakeContext(
+  key: string,
+  journal: unknown[] = [],
+): restate.ObjectContext {
   const run = async (nameOrAction: unknown, maybeAction?: unknown) => {
     const action =
       typeof nameOrAction === "function" ? nameOrAction : maybeAction;
-    return await (action as () => unknown)();
+    try {
+      const result = await (action as () => unknown)();
+      journal.push(result);
+      return result;
+    } catch (error) {
+      journal.push(String(error));
+      throw error;
+    }
   };
   return { key, run } as unknown as restate.ObjectContext;
 }
@@ -224,6 +234,83 @@ it("pipeExec pipes a local command into the remote one", async ({ expect }) => {
     argv: ["op", "read", "--", "reference"],
   });
   expect(calls[0].command).toEqual(["podman", "secret", "create", "-"]);
+});
+
+it("pipes a logical secret without journaling echoed bytes", async ({
+  expect,
+}) => {
+  const { transport, calls } = fakeTransport({
+    stdout: "id\nfake-secret-value",
+    stderr: "fake-secret-value",
+  });
+  const { ssh } = createSshModel(transport, testRegistry(), {
+    resolve: async () => "fake-secret-\r\nvalue\n",
+    verify: async () => undefined,
+  });
+  const journal: unknown[] = [];
+  const result = await modelRoutes(ssh).object.pipeExec(
+    fakeContext("athena", journal),
+    {
+      spec: { profile: "athena" },
+      localPrefix: { secretRef: "podman.example", stripNewlines: true },
+      command: ["podman", "secret", "create", "-"],
+    },
+  );
+
+  expect(calls[0].localPrefix).toEqual({ text: "fake-secret-value" });
+  expect(result.stdout).toBe("id\n[redacted]");
+  expect(JSON.stringify(journal)).not.toContain("fake-secret-value");
+});
+
+it("hides secret-bearing transport exceptions from the journal", async ({
+  expect,
+}) => {
+  const { transport } = fakeTransport();
+  transport.pipe = async () => {
+    throw new Error("broken pipe with fake-secret-value");
+  };
+  const { ssh } = createSshModel(transport, testRegistry(), {
+    resolve: async () => "fake-secret-value",
+    verify: async () => undefined,
+  });
+  const journal: unknown[] = [];
+  await expect(
+    modelRoutes(ssh).object.pipeExec(fakeContext("athena", journal), {
+      spec: { profile: "athena" },
+      localPrefix: {
+        text: "{{secret:password}}",
+        secretReferences: { password: "valkey.admin-password" },
+      },
+      command: ["valkey-cli", "ping"],
+    }),
+  ).rejects.toThrow("Secret-bearing SSH command failed");
+  expect(JSON.stringify(journal)).not.toContain("fake-secret-value");
+});
+
+it("renders a file inside SSH without journaling its failed write", async ({
+  expect,
+}) => {
+  const { transport } = fakeTransport();
+  const writes: string[] = [];
+  transport.writeFile = async (_profile, _path, content) => {
+    writes.push(content);
+    throw new Error(`Failed to write ${content}`);
+  };
+  const { ssh } = createSshModel(transport, testRegistry(), {
+    resolve: async () => "fake-secret-value",
+    verify: async () => undefined,
+  });
+  const journal: unknown[] = [];
+  await expect(
+    modelRoutes(ssh).object.writeFile(fakeContext("athena", journal), {
+      spec: { profile: "athena" },
+      path: "/etc/example.conf",
+      content: "password={{secret:password}}\n",
+      secretReferences: { password: "storage.password" },
+    }),
+  ).rejects.toThrow("Secret-bearing SSH file write failed");
+  expect(writes).toEqual(["password=fake-secret-value\n"]);
+  expect(JSON.stringify(journal)).not.toContain("fake-secret-value");
 });
 
 it("an unknown profile fails permanently", async ({ expect }) => {
