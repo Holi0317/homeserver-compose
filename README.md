@@ -77,10 +77,9 @@ Stack and decisions (POC = `lab-vwd.1`):
   shared `status` handler reads this `resource/current` snapshot without
   remote I/O, and successful destroy removes it. Resource-specific KV remains
   under the owning model.
-- **Activities and gates**: `src/resource/ssh/service.ts` is the SSH model; the
+- **Remote activities**: `src/resource/ssh/service.ts` is the SSH model; the
   remote operations of the `Ssh` model run inside its own `ctx.run`, so every
   remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
-  `src/runtime/human-gate.ts` pairs durable promise wait/resolve calls.
 - **Secrets**: resource `secretRef` fields and template maps use logical names
   such as `valkey.admin-password`. The worker's 1Password adapter resolves them
   from the `password` field of the matching item in the `homelab` vault.

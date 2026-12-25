@@ -14,12 +14,6 @@ export interface SecretStore {
   verify(ref: SecretRef): Promise<void>;
 }
 
-/** Separate capability for opted-in publishers. Call inside the activity. */
-export interface SecretWriter {
-  /** Fill a provisioned destination, retry the same value, or fail on conflict. */
-  write(destination: SecretRef, value: string): Promise<void>;
-}
-
 export const secretStore: SecretStore = onePassword;
 
 export async function verifySecretRef(
