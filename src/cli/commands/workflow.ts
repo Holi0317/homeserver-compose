@@ -1,45 +1,41 @@
-import * as z from "zod";
-import { defineCommand, defineOptions } from "zodline";
+import { Command } from "@commander-js/extra-typings";
 import { resolveIngressUrl, type CliDependencies } from "../dependencies.ts";
 import { readInput } from "../input.ts";
-import { inputFileOption, inputOption, ingressUrlOption } from "../options.ts";
+import {
+  inputFileOption,
+  inputOption,
+  ingressUrlOption,
+  parsePositional,
+} from "../options.ts";
 import { invoke } from "../restate.ts";
 import { printJson } from "../render.ts";
 
-const options = defineOptions(
-  z.object({
-    input: inputOption,
-    inputFile: inputFileOption,
-    ingressUrl: ingressUrlOption,
-    send: z
-      .boolean()
-      .optional()
-      .describe("Submit asynchronously (default for the run handler)"),
-    wait: z
-      .boolean()
-      .optional()
-      .describe("Wait for completion (request/response)"),
-  }),
-);
-
 export function workflowCommand(dependencies: CliDependencies) {
-  return defineCommand({
-    description:
+  return new Command("workflow")
+    .description(
       "Invoke a workflow; each workflow id is single-use, so bump it per dev iteration",
-    examples: [
-      "lab workflow <workflow> <key> [handler]",
-      "lab workflow AppCaddy caddy-deploy-20261016 --input '{\"restartContainer\":false}'",
-    ],
-    options,
-    args: z.tuple([
-      z.string().min(1).describe("Workflow service name, e.g. AppCaddy"),
-      z
-        .string()
-        .min(1)
-        .describe("Workflow id; single-use, encode a run id like caddy#run-3"),
-      z.string().min(1).default("run").describe("Handler name (default: run)"),
-    ]),
-    action: async (opts, [workflow, key, handler]) => {
+    )
+    .addHelpText(
+      "after",
+      "\nExamples:\n  lab workflow AppCaddy caddy-deploy-20261016 --input '{\"restartContainer\":false}'",
+    )
+    .addOption(inputOption())
+    .addOption(inputFileOption())
+    .addOption(ingressUrlOption())
+    .option("--send", "Submit asynchronously (default for the run handler)")
+    .option("--wait", "Wait for completion (request/response)")
+    .argument(
+      "<workflow>",
+      "Workflow service name, e.g. AppCaddy",
+      parsePositional,
+    )
+    .argument(
+      "<key>",
+      "Workflow id; single-use, encode a run id like caddy#run-3",
+      parsePositional,
+    )
+    .argument("[handler]", "Handler name", parsePositional, "run")
+    .action(async (workflow, key, handler, opts) => {
       if (opts.send === true && opts.wait === true) {
         throw new Error("--send and --wait are mutually exclusive");
       }
@@ -53,6 +49,5 @@ export function workflowCommand(dependencies: CliDependencies) {
         input,
       );
       printJson(dependencies.stdout, result);
-    },
-  });
+    });
 }

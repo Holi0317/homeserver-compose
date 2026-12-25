@@ -1,22 +1,18 @@
-import * as z from "zod";
-import { defineCommand, defineOptions } from "zodline";
+import { Command } from "@commander-js/extra-typings";
 import { resolveAdminUrl, type CliDependencies } from "../dependencies.ts";
-import { adminUrlOption, jsonOption } from "../options.ts";
+import { adminUrlOption, jsonOption, parsePositional } from "../options.ts";
 import { appendPath, requestJson } from "../restate.ts";
 import { printJson } from "../render.ts";
 
-const options = defineOptions(
-  z.object({ adminUrl: adminUrlOption, json: jsonOption }),
-);
-
 export function killCommand(dependencies: CliDependencies) {
-  return defineCommand({
-    description:
+  return new Command("kill")
+    .description(
       "Force-finalize a corrupted or zombie invocation (completed-with-failure)",
-    examples: ["lab kill <invocation-id>"],
-    options,
-    args: z.tuple([z.string().min(1).describe("Invocation ID to kill")]),
-    action: async (opts, [invocationId]) => {
+    )
+    .addOption(adminUrlOption())
+    .addOption(jsonOption())
+    .argument("<invocation-id>", "Invocation ID to kill", parsePositional)
+    .action(async (invocationId, opts) => {
       const result = await requestJson(
         dependencies.fetch,
         appendPath(
@@ -28,6 +24,5 @@ export function killCommand(dependencies: CliDependencies) {
       if (opts.json === true || result !== null) {
         printJson(dependencies.stdout, result);
       }
-    },
-  });
+    });
 }

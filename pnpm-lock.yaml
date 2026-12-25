@@ -208,6 +208,12 @@ importers:
 
   .:
     dependencies:
+      '@commander-js/extra-typings':
+        specifier: ~15.1.0
+        version: 15.1.0(commander@15.1.0)
+      commander:
+        specifier: ~15.1.0
+        version: 15.1.0
       ssh2:
         specifier: 1.17.0
         version: 1.17.0
@@ -217,9 +223,6 @@ importers:
       zod:
         specifier: ^4.6.6
         version: 4.6.6
-      zodline:
-        specifier: ^0.4.1
-        version: 0.4.1(zod@4.6.6)
     devDependencies:
       '@eslint/js':
         specifier: ^10.0.1
@@ -274,6 +277,11 @@ packages:
 
   '@cacheable/utils@2.5.0':
     resolution: {integrity: sha512-buipgOVDkkPXNR5+xBpDw7Zk2n1EvU7qBJCNUcL7rhQ//kfpOXPAvQ511Os0vpLYJ1pZnvudNytkQt2hst3wqA==}
+
+  '@commander-js/extra-typings@15.1.0':
+    resolution: {integrity: sha512-FsI7l5tFON52RyyDKyCkvwFl+peHZuP5TZ7AhxbDFGo/5T6KQd4+KE48aJ8jrDSSAQDvZ8hYKX47fmwZ5bGFNw==}
+    peerDependencies:
+      commander: ~15.1.0
 
   '@emnapi/core@1.10.0':
     resolution: {integrity: sha512-yq6OkJ4p82CAfPl0u9mQebQHKPJkY7WrIuk205cTYnYe+k2Z8YBh11FrbRG/H6ihirqcacOgl2BIO8oyMQLeXw==}
@@ -979,6 +987,10 @@ packages:
     resolution: {integrity: sha512-77PSwercCZU2Fc4sX94eF8k8Pxte6JAwL4/ICZLFjJLqegs7kCuAsqqj/70NQF6TvDpgFjkubQB2FW2ZZddvQg==}
     engines: {node: '>=8'}
 
+  commander@15.1.0:
+    resolution: {integrity: sha512-cgnQ88TRrWcC7pVq46RzJVRMktu3W2RcbnoidnfBsl1bmDCBwJS/udcIZpKoCrbAYYaCqsz1yZCVIgbIaU3ddQ==}
+    engines: {node: '>=22.12.0'}
+
   comment-parser@1.4.9:
     resolution: {integrity: sha512-+2AvZKjJaNq9GQljm3tr0utwrig5BL+jgJGvz5rDpGKNIp+ojcRXWUwBbh/sGIi1QCprR6PsKFakub+w1v+4hQ==}
     engines: {node: '>= 12.0.0'}
@@ -1640,12 +1652,6 @@ packages:
   zod@4.6.6:
     resolution: {integrity: sha512-4UmzQUF5fxvfcYHlbjBmejU+w+hbDnWFx4aS8kBx7nPBHcO2SqPbpAG8snbdg+Xse4pRefR98hgjFgIMCI/UhA==}
 
-  zodline@0.4.1:
-    resolution: {integrity: sha512-Z89F3s+2JnK8lGhnO8a+uuVaqpvYwzUEXOAQLRdv+WQAK8vNL+rcan650wvOBLOigecg1qtZeuJxTJN9vCHeVg==}
-    engines: {node: '>=16.0.0'}
-    peerDependencies:
-      zod: ^4.0.0
-
 snapshots:
 
   '@cacheable/memory@2.2.0':
@@ -1659,6 +1665,10 @@ snapshots:
     dependencies:
       hashery: 1.5.1
       keyv: 5.6.0
+
+  '@commander-js/extra-typings@15.1.0(commander@15.1.0)':
+    dependencies:
+      commander: 15.1.0
 
   '@emnapi/core@1.10.0':
     dependencies:
@@ -2198,6 +2208,8 @@ snapshots:
   change-case@5.4.4: {}
 
   ci-info@4.4.0: {}
+
+  commander@15.1.0: {}
 
   comment-parser@1.4.9: {}
 
@@ -2792,7 +2804,3 @@ snapshots:
   yocto-queue@0.1.0: {}
 
   zod@4.6.6: {}
-
-  zodline@0.4.1(zod@4.6.6):
-    dependencies:
-      zod: 4.6.6

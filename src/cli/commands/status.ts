@@ -1,21 +1,16 @@
-import * as z from "zod";
-import { defineCommand, defineOptions } from "zodline";
+import { Command } from "@commander-js/extra-typings";
 import { resolveAdminUrl, type CliDependencies } from "../dependencies.ts";
 import { InvocationDetailSchema, queryRows, sqlLiteral } from "../restate.ts";
 import { formatStatus, printJson } from "../render.ts";
-import { adminUrlOption, jsonOption } from "../options.ts";
-
-const options = defineOptions(
-  z.object({ adminUrl: adminUrlOption, json: jsonOption }),
-);
+import { adminUrlOption, jsonOption, parsePositional } from "../options.ts";
 
 export function statusCommand(dependencies: CliDependencies) {
-  return defineCommand({
-    description: "Show one invocation in detail",
-    examples: ["lab status <invocation-id>"],
-    options,
-    args: z.tuple([z.string().min(1).describe("Invocation ID")]),
-    action: async (opts, [invocationId]) => {
+  return new Command("status")
+    .description("Show one invocation in detail")
+    .addOption(adminUrlOption())
+    .addOption(jsonOption())
+    .argument("<invocation-id>", "Invocation ID", parsePositional)
+    .action(async (invocationId, opts) => {
       const rows = await queryRows(
         dependencies.fetch,
         resolveAdminUrl(opts.adminUrl, dependencies.env),
@@ -35,6 +30,5 @@ export function statusCommand(dependencies: CliDependencies) {
       } else {
         dependencies.stdout(formatStatus(parsedRow.data));
       }
-    },
-  });
+    });
 }

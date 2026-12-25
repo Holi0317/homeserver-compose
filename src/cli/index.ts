@@ -1,5 +1,5 @@
 import * as z from "zod";
-import { defineConfig, processConfig } from "zodline";
+import { Command, CommanderError } from "@commander-js/extra-typings";
 import { killCommand } from "./commands/kill.ts";
 import { modelCommand } from "./commands/model.ts";
 import { purgeCommand } from "./commands/purge.ts";
@@ -14,28 +14,39 @@ export async function runLabCli(
   overrides: Partial<CliDependencies> = {},
 ): Promise<number> {
   const dependencies = { ...defaultDependencies, ...overrides };
-  const config = defineConfig({
-    meta: {
-      name: "lab",
-      description: "Homelab Restate control CLI",
-    },
-    commands: {
-      model: modelCommand(dependencies),
-      workflow: workflowCommand(dependencies),
-      runs: runsCommand(dependencies),
-      status: statusCommand(dependencies),
-      kill: killCommand(dependencies),
-      purge: purgeCommand(dependencies),
-      "state wipe": stateWipeCommand(dependencies),
-    },
-  });
+  const program = new Command("lab")
+    .description("Homelab Restate control CLI")
+    .configureOutput({
+      writeOut: dependencies.stdout,
+      writeErr: dependencies.stderr,
+      outputError: (message, write) =>
+        write(
+          `lab: ${message.replace(/^error: unknown option/, "Unknown option").replace(/^error: /, "")}`,
+        ),
+    })
+    .exitOverride()
+    .helpCommand(false);
+  const state = program
+    .command("state")
+    .description("Manage virtual-object state");
+  state.addCommand(stateWipeCommand(dependencies).copyInheritedSettings(state));
+  for (const command of [
+    modelCommand(dependencies),
+    workflowCommand(dependencies),
+    runsCommand(dependencies),
+    statusCommand(dependencies),
+    killCommand(dependencies),
+    purgeCommand(dependencies),
+  ]) {
+    program.addCommand(command.copyInheritedSettings(program));
+  }
 
-  const args = argv[0] === "help" ? ["--help", ...argv.slice(1)] : argv;
+  const args = argv[0] === "help" ? [...argv.slice(1), "--help"] : argv;
   try {
-    const result = processConfig(config, args);
-    await result.command.action(result.options, result.args);
+    await program.parseAsync(args, { from: "user" });
     return 0;
   } catch (error) {
+    if (error instanceof CommanderError) return error.exitCode;
     dependencies.stderr(`lab: ${formatError(error)}\n`);
     return 1;
   }

@@ -1,21 +1,16 @@
-import * as z from "zod";
-import { defineCommand, defineOptions } from "zodline";
+import { Command } from "@commander-js/extra-typings";
 import { resolveAdminUrl, type CliDependencies } from "../dependencies.ts";
-import { adminUrlOption, jsonOption } from "../options.ts";
+import { adminUrlOption, jsonOption, parsePositional } from "../options.ts";
 import { appendPath, requestJson } from "../restate.ts";
 import { printJson } from "../render.ts";
 
-const options = defineOptions(
-  z.object({ adminUrl: adminUrlOption, json: jsonOption }),
-);
-
 export function purgeCommand(dependencies: CliDependencies) {
-  return defineCommand({
-    description: "Clear the journal of a killed invocation",
-    examples: ["lab purge <invocation-id>"],
-    options,
-    args: z.tuple([z.string().min(1).describe("Invocation ID to purge")]),
-    action: async (opts, [invocationId]) => {
+  return new Command("purge")
+    .description("Clear the journal of a killed invocation")
+    .addOption(adminUrlOption())
+    .addOption(jsonOption())
+    .argument("<invocation-id>", "Invocation ID to purge", parsePositional)
+    .action(async (invocationId, opts) => {
       const result = await requestJson(
         dependencies.fetch,
         appendPath(
@@ -30,6 +25,5 @@ export function purgeCommand(dependencies: CliDependencies) {
       if (opts.json === true || result !== null) {
         printJson(dependencies.stdout, result);
       }
-    },
-  });
+    });
 }

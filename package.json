@@ -32,9 +32,10 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@commander-js/extra-typings": "~15.1.0",
+    "commander": "~15.1.0",
     "ssh2": "1.17.0",
     "yaml": "2.9.1",
-    "zod": "^4.6.6",
-    "zodline": "^0.4.1"
+    "zod": "^4.6.6"
   }
 }

@@ -1,5 +1,5 @@
 import * as z from "zod";
-import { defineCommand, defineOptions } from "zodline";
+import { Command, Option } from "@commander-js/extra-typings";
 import { resolveAdminUrl, type CliDependencies } from "../dependencies.ts";
 import { adminUrlOption, jsonOption } from "../options.ts";
 import { listRuns } from "../restate.ts";
@@ -16,39 +16,32 @@ const INVOCATION_STATUSES = [
   "completed",
 ] as const;
 
-const options = defineOptions(
-  z.object({
-    adminUrl: adminUrlOption,
-    json: jsonOption,
-    all: z
-      .boolean()
-      .optional()
-      .describe("Include completed invocations (excluded by default)"),
-    service: z.string().optional().describe("Filter by target service name"),
-    key: z.string().optional().describe("Filter by target service key"),
-    status: z
-      .enum(INVOCATION_STATUSES)
-      .optional()
-      .describe("Filter by invocation status"),
-    limit: z.coerce
-      .number()
-      .int()
-      .min(1)
-      .max(1000)
-      .default(25)
-      .describe("Maximum number of invocations to list (1-1000)"),
-  }),
-);
+const limitSchema = z.coerce.number().int().min(1).max(1000);
 
 export function runsCommand(dependencies: CliDependencies) {
-  return defineCommand({
-    description: "List Restate invocations",
-    examples: [
-      "lab runs [--all] [--service <name>] [--key <key>] [--status <status>] [--limit <count>] [--json]",
-      "lab runs --service AppCaddy --limit 10",
-    ],
-    options,
-    action: async (opts) => {
+  return new Command("runs")
+    .description("List Restate invocations")
+    .addHelpText(
+      "after",
+      "\nExamples:\n  lab runs --service AppCaddy --limit 10",
+    )
+    .addOption(adminUrlOption())
+    .addOption(jsonOption())
+    .option("--all", "Include completed invocations (excluded by default)")
+    .option("--service <name>", "Filter by target service name")
+    .option("--key <key>", "Filter by target service key")
+    .addOption(
+      new Option("--status <status>", "Filter by invocation status").choices([
+        ...INVOCATION_STATUSES,
+      ]),
+    )
+    .option(
+      "--limit <count>",
+      "Maximum number of invocations to list (1-1000)",
+      (value) => limitSchema.parse(value),
+      25,
+    )
+    .action(async (opts) => {
       const rows = await listRuns(
         dependencies.fetch,
         resolveAdminUrl(opts.adminUrl, dependencies.env),
@@ -65,6 +58,5 @@ export function runsCommand(dependencies: CliDependencies) {
       } else {
         dependencies.stdout(formatRuns(rows));
       }
-    },
-  });
+    });
 }

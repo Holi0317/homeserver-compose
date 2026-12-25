@@ -1,4 +1,4 @@
-import { it } from "vitest";
+import { expect, it } from "vitest";
 import { runLabCli } from "./index.ts";
 
 interface RecordedRequest {
@@ -306,3 +306,55 @@ it("admin API errors surface the operation and HTTP status", async ({
     /killing invocation 'inv_missing' failed: HTTP 404: invocation not found/,
   );
 });
+
+it.each<[string[], string]>([
+  [["--help"], "Homelab Restate control CLI"],
+  [["help", "state"], "Manage virtual-object state"],
+  [["help", "state", "wipe"], "lab state wipe File"],
+  [["workflow", "-h"], "--input-file"],
+])("renders help for %j without dispatching", async (argv, text) => {
+  const io = dependencies(async () => {
+    throw new Error("help must not contact Restate");
+  });
+  expect(await runLabCli(argv, io.overrides)).toBe(0);
+  expect(io.stdout.join("")).toContain(text);
+  expect(io.stderr).toEqual([]);
+});
+
+it("accepts interleaved options and treats --help after -- as a literal key", async ({
+  expect,
+}) => {
+  const requests: RecordedRequest[] = [];
+  const io = dependencies(async (input, init) => {
+    requests.push({ input, init });
+    return new Response("{}");
+  });
+  const code = await runLabCli(
+    ["workflow", "--input={}", "AppCaddy", "--wait", "--", "--help"],
+    io.overrides,
+  );
+  expect(code).toBe(0);
+  expect(requests).toHaveLength(1);
+  expect(String(requests[0]?.input)).toContain("/call/AppCaddy/--help/run");
+});
+
+it.each<[string[], RegExp]>([
+  [["state", "wipe", "File", "key", "extra"], /too many arguments/],
+  [["state", "wipe", "File"], /missing required argument/],
+  [["state", "wipe", "File", "key", "--bogus"], /Unknown option/],
+  [["runs", "--limit"], /argument missing/],
+  [["runs", "--limit=1001"], /1000/],
+  [["runs", "--status=invalid"], /Allowed choices/],
+])(
+  "rejects malformed argv %j before contacting Restate",
+  async (argv, error) => {
+    let called = false;
+    const io = dependencies(async () => {
+      called = true;
+      return new Response("{}");
+    });
+    expect(await runLabCli(argv, io.overrides)).toBe(1);
+    expect(called).toBe(false);
+    expect(io.stderr.join("")).toMatch(error);
+  },
+);
