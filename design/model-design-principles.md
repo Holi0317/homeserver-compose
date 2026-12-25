@@ -1,467 +1,294 @@
 # Model design principles
 
-**Status:** Long-lived
-
-This is the canonical guide for choosing model types, model boundaries, methods,
-and resources in this repository. Future extensions and model definitions
-should follow this document.
-
-This document records stable model design decisions and should remain useful
-after individual migrations are complete. The stable remote transport boundary
-is documented in [`remote-execution.md`](./remote-execution.md).
-
-## Evidence and vocabulary
-
-The cloned `@adam/cfgmgmt` extension demonstrates the repository's supported
-model namespace shape:
-
-```text
-@adam/cfgmgmt/file
-@adam/cfgmgmt/directory
-@adam/cfgmgmt/systemd
-```
-
-Its manifest maps nested source paths such as
-`adam/cfgmgmt/systemd.ts` to those model types. `swamp model type search
-cfgmgmt --json` confirms that multiple `/` segments are valid model type names.
-
-Use the shape:
-
-```text
-@collective/domain/resource
-```
-
-The domain segment names the external system or family. The final segment names
-the resource contract. A type name is user-facing API; choose it for long-term
-clarity, not for a current implementation folder or method name.
-
-## Core principles
-
-### 1. One model type, one resource contract
-
-A model instance should have one clear owner, identity, desired state, current
-state, and lifecycle. Methods act on that resource; methods are not separate
-model types.
-
-Good examples:
-
-```text
-@adam/cfgmgmt/file
-@adam/cfgmgmt/directory
-@holi0317/systemd/unit
-@holi0317/systemd/quadlet
-@holi0317/postgres/database
-```
-
-Avoid a catch-all type with a large `kind` union when the kinds have different
-paths, lifecycle rules, or state interpretation. Conversely, do not create a
-new type for every filename extension when the resource contract and lifecycle
-are the same.
-
-### 2. Split types only when semantics split
-
-Create separate types when at least two of these differ materially:
-
-- global argument schema and required identity;
-- desired-state invariants or validation;
-- remote paths or ownership boundaries;
-- generated resource names;
-- lifecycle transitions or idempotency rules;
-- resource/data schemas or failure interpretation;
-- available methods and their meanings.
-
-A split must remove ambiguity, not merely move a conditional into another file.
-Raw systemd unit suffixes share one lifecycle and should remain one `unit` type.
-Quadlet suffixes share one source-file contract and should remain one `quadlet`
-type. Do not create `/service`, `/timer`, `/network`, or `/volume` types only
-because those suffixes exist.
-
-### 3. Prefer existing models before creating custom ones
-
-Before adding a type:
-
-1. Search the registry and local model catalog.
-2. Describe candidate types and compare their methods and schemas.
-3. Use an existing type when its resource contract fits.
-4. Extend or request a missing capability when appropriate.
-5. Create a custom extension only for the remaining gap.
-
-`@adam/cfgmgmt/systemd` is the starting point for conventional systemd
-services and unit files. Its `check` / `apply` / `restart` / `logs` shape and
-compliance-oriented state resource are useful baselines. It is already used by
-`models/bootstrap/journald-restart.yaml`.
-
-Reuse is not a goal by itself. A custom type is justified when the existing
-contract would require duplicated connection credentials, bypass the repository
-`@swamp/ssh` fleet, misrepresent a different resource kind, or omit required
-ownership and lifecycle behavior. The current Quadlet requirements are one
-such gap. Do not copy `@adam/cfgmgmt/_lib/ssh.ts`; it implements a separate SSH
-client. Use the shared adapter described in `remote-execution.md`.
-
-### 4. Model desired state; make actions explicit
-
-Declarative resources should converge toward desired state:
-
-- `refresh` reports and records compliance without remote mutation;
-- `apply` performs the minimum required in-place changes and records a fresh
-  post-apply observation;
-- `destroy` removes state owned by the model when destruction is meaningful.
-
-Imperative operations such as `restart`, `rotate_password`, and `logs` may be
-methods, but their descriptions and output must identify them as actions or
-observations rather than convergence. A successful observation must not be
-reported as a mutation merely because its command exited zero.
-
-Models may use domain-specific names such as `deploy` when deployment is the
-actual contract, but they must still distinguish desired state, current state,
-and mutation boundaries.
-
-### Desired lifecycle belongs in global arguments
-
-Desired state is part of the model definition and should be available to every
-method, so lifecycle requirements belong in global arguments rather than only
-on `apply`. Invocation-specific consent and execution controls remain method
-arguments.
-
-For systemd-family models, use optional desired-state fields:
-
-```ts
-const GlobalArgsSchema = z.object({
-  enabled: z.boolean().optional().describe(
-    "If provided, converge whether the resource is enabled",
-  ),
-  state: z.enum(["running", "stopped"]).optional().describe(
-    "If provided, converge the active state",
-  ),
-});
-```
-
-Omitted means leave that dimension unchanged. `enabled: false` means ensure
-disabled; `state: "stopped"` means ensure inactive. This avoids ambiguous
-boolean action flags such as `start: false`, which could mean either "do not
-start" or "ensure stopped".
-
-`allowRecreate` remains an `apply` method argument because it is explicit
-per-invocation consent for a destructive operation, not desired resource
-state.
-
-### 5. Destructive replacement requires explicit consent
-
-Some drift cannot be repaired in place. Examples include changing an immutable
-resource identity, changing a systemd unit name, changing a Quadlet source name,
-or replacing a resource whose only safe update is destroy-then-create. This is
-analogous to Terraform replacement behavior.
-
-Any model whose `apply` method can require destructive replacement MUST expose an
-`allowRecreate` method argument:
-
-```ts
-const ApplyArgsSchema = z.object({
-  allowRecreate: z.boolean().default(false).describe(
-    "Permit destroy-then-create when the desired state cannot be applied in place",
-  ),
-});
-```
-
-The serialized model input uses the same camelCase spelling:
-
-```yaml
-methods:
-  apply:
-    arguments:
-      allowRecreate: false
-```
-
-Rules:
-
-1. The default is `false`.
-2. The model must detect and classify replacement drift before mutating.
-3. When replacement is required and `allowRecreate` is false, the method must
-   fail without stopping, deleting, or partially replacing the resource.
-4. The method must persist diagnostic state explaining that recreation is
-   required and identify the old and desired identities where safe.
-5. When `allowRecreate` is true, the method may perform an explicit
-   destroy-then-create sequence and must record that replacement occurred.
-6. Cleanup failures must fail the method and leave an actionable diagnostic
-   resource; they must never be hidden as ordinary drift.
-7. Models that can converge entirely in place should not add this flag merely
-   for symmetry.
-
-`allowRecreate` is a safety gate, not a request to recreate on every apply. The
-normal path remains idempotent in-place convergence.
-
-### 6. Resources are the durable contract
-
-Every mutating or diagnostic method should write typed data answering:
-
-- what resource was targeted;
-- what desired state was evaluated;
-- what current state was observed afterward;
-- what changes were detected or applied;
-- whether the result was compliant, applied, replaced, failed, or observed;
-- what error and timestamp belong to the result.
-
-Use stable resource names for the same logical resource. Do not put a random
-operation ID in the primary state resource. Keep noisy command output in a
-separate run or observation resource when it would make state comparison
-unhelpful.
-
-Never put credentials, private keys, database passwords, or sensitive command
-arguments in resource attributes, tags, logs, or error messages.
-
-### 7. One source of truth for transport
-
-Model types describe remote resources, not transport implementations. Remote
-custom models bind to the transport model: the `@swamp/ssh` fleet while the
-swamp automation is live, the `Ssh` model on the Restate stack. They must not
-create private SSH pools, invoke local SSH binaries, or duplicate
-authentication, multiplexing, and retry policy.
-
-Connection identity should be a reusable reference: a fleet/host reference on
-the swamp stack, a named connection profile from `config/ssh.yaml` on the
-Restate stack. Domain options such as system/user mode, container name,
-database name, and resource paths remain in the owning model.
-
-The transport model owns the connection configuration. A resource model names
-a profile and calls the transport model; it never reads connection details
-itself. See [`remote-execution.md`](./remote-execution.md) for the profile
-contract and the concurrency rules.
-
-### 8. Workflows orchestrate; models do not become workflows
-
-A model method manages one resource and returns typed data. Workflows own
-ordering, fan-out, dependencies, guards, and cross-model coordination.
-
-Do not add a model type solely to sequence several existing methods. Do not hide
-a multi-resource deployment graph inside a model whose resource identity is
-unclear. If a model intentionally produces multiple resources, use a
-well-defined factory contract and document each output identity.
-
-### 9. Errors and expected non-zero exits are explicit
-
-Schemas should reject invalid identities before remote work. Methods should
-write diagnostic data before raising an error when the framework permits it.
-Expected non-zero command exits must be explicit; never treat every non-zero
-exit as success to make a probe convenient.
-
-Replacement-required drift is a distinct error from an execution failure. It
-should be queryable and actionable, not represented as a generic shell error.
-
-### 10. Test the observable contract
-
-Test model logic at three levels:
-
-1. pure state and command builders without a host;
-2. fake transport/context tests for resource, replacement, and error behavior;
-3. one real smoke scenario through the declared fleet.
-
-At minimum, replacement-capable models need tests for:
-
-- no drift and ordinary in-place drift;
-- replacement drift with the default false flag;
-- replacement drift with `allowRecreate: true`;
-- failure during destroy and failure during create;
-- persisted diagnostic data for each failure transition.
-
-A model is not complete when it only compiles; its observable data contract and
-failure transitions must be verified.
-
-## Systemd model family
-
-The intended custom family is:
-
-```text
-@holi0317/systemd/unit
-@holi0317/systemd/quadlet
-```
-
-`unit` owns one raw systemd unit or pre-existing conventional unit. `quadlet`
-owns one Quadlet source file and its generated systemd unit. They share remote
-transport and lifecycle helpers but do not share a `kind` union in their public
-schemas.
-
-A unit-name change is replacement drift because it changes the managed file
-identity and potentially the generated runtime identity. The `apply` method
-for both types must use the `allowRecreate` rule above. Ordinary content,
-enablement, and active-state changes should remain in-place when systemd
-supports them.
-
-`@adam/cfgmgmt/systemd` remains a valid starting point and may continue to own
-simple conventional systemd resources. The custom types exist when the
-repository needs the fleet reference, Tailscale behavior, tracked-file
-ownership, Quadlet semantics, readiness behavior, or replacement safety that
-the existing type does not provide.
-
-Do not add speculative types for logs, readiness, masks, presets, or drop-ins.
-Create one only when it has independent desired state, ownership, and lifecycle
-that cannot be represented clearly as a method/resource of `unit` or `quadlet`.
-
-## PostgreSQL model family
-
-The PostgreSQL model family owns separate, independently managed resources:
-
-```text
-@holi0317/postgres/role
-@holi0317/postgres/database
-@holi0317/podman/secret
-```
-
-`postgres/role` manages one cluster role and its password without persisting the
-password. `postgres/database` manages one logical database owned by a single
-`LOGIN` role. For existing databases, an ownership change reassigns objects owned
-by the previous database owner in that database before changing the database
-owner; it does not rewrite objects owned by unrelated roles or change ACLs.
-
-The applications currently in scope perform schema migrations through their
-normal database connection, so each application role is both its runtime role
-and database owner. The model family intentionally does not expose speculative
-reader, writer, or migrator abstractions.
-
-`podman/secret` is independent of PostgreSQL. Application workflows may point
-the role password and Podman secret value at the same vault expression, but
-neither resource owns the other.
-
-The bootstrap PostgreSQL role and database are adopted after the container is
-ready. Bootstrap environment variables initialize an empty cluster only; live
-role passwords are converged by the PostgreSQL role model.
-
-Database replacement or destruction can destroy data. Destructive methods are
-gated explicitly, and role destruction does not implicitly drop owned objects.
-
-## Valkey model family
-
-The shared Valkey instance is platform infrastructure owned by the
-`models/apps/valkey/` resources: a data directory with an ACL bootstrap, the
-private `valkey.network` bridge, the container, and a readiness probe. They
-converge through the `machine-shared` workflow.
-
-`@holi0317/valkey/user` owns one ACL user of the shared instance. Per-consumer
-ACL users are the application isolation boundary: each consumer gets its own
-username and vault-backed password (`~*` keys, `&*` channels, `+@all`
-commands by default, overridable per instance). Passwords converge as SHA-256
-hashes, so plaintext secrets never appear in remote command arguments, state
-resources, or `users.acl`. The model authenticates over the container-local
-Unix socket as the default user, mirroring how `postgres/role` uses the
-container's local socket.
-
-The default user carries the administrative credential (`valkey.admin-password`
-in the vault) and is converged by the `valkey-default-user` model. Rotating it
-follows the documented runbook: rotate the vault secret, delete
-`/srv/persistent/valkey/data/users.acl`, re-apply `valkey-data-dir`, restart
-`valkey.service`, then reconverge `machine-shared`. The bootstrap writes only
-the password hash; the socket path still requires an authenticated ACL
-connection, so there is no credential-free management path.
-
-Each consumer is also allocated one logical database (Valkey's default 16
-`SELECT` slots): 0 is reserved for the default/administrative user, consumers
-take 1-15. The allocation is a declared field on the user model recorded in
-its state resource; application wiring must connect to that index
-(`redis://.../N`, `REDIS_DB`, `DBINDEX`, and so on). The server cannot pin a
-user to a database — `SELECT` permission is all-or-nothing per user — so this
-is a keyspace separation convention, not an enforcement boundary. It prevents
-key collisions between consumers, scopes `FLUSHDB` to one consumer, and gives
-per-database key counts in `INFO`. The ACL password remains the actual
-isolation boundary.
-
-Rejected alternative: separating consumers only by logical database numbers
-behind one shared password (the legacy Ansible `redis`/`redict` role
-approach). Any consumer holding that single credential could then read or
-`FLUSHALL` every other consumer's keyspace, and rotation would couple all
-consumers at once. Per-user ACLs keep rotation and blast radius per
-application; logical databases layer keyspace separation on top of it.
-
+This is the design guide for Restate resource models. A **model** defines how
+one kind of resource behaves. A **resource** is a keyed instance of that model.
+A **workflow** coordinates resources to deploy an application or a machine.
+
+Model definitions live in `src/resource/`, instance declarations and workflows
+in `src/app/`. Register each Restate service in `src/worker.ts`. The shared
+model API is [`defineModel`](../src/lib/model.ts).
+
+This guide describes the **target contract** for model authors. Today the
+wrapper provides snapshots and kind-specific destroy handlers. Managed claims,
+reviewed cleanup and `forget` are design decisions, not available operations.
+
+## Choosing a resource boundary
+
+Give each kind one clear identity, desired state, observation and lifecycle.
+Name it for the resource, not the operation. `PostgresRole` and
+`PostgresDatabase` are separate kinds because they have independent identities,
+invariants and removal rules. Creating a database isn't a method on its owner.
+Conversely, a restart is an action on `SystemdUnit`, not a resource in its own
+right.
+
+Before adding a kind, check whether an existing model can express the same
+contract. Split kinds when their identities, validation, managed artifacts,
+lifecycle or failure semantics materially differ. A different file extension
+or command alone isn't a reason to split. Keep domain-specific helpers beside
+the model rather than branching on resource kind in `defineModel`.
+
+### Identity and scope
+
+The Restate object address is the pair **(model name, key)**. An exclusive
+handler serializes work at that address, not across every object that touches
+the same host. A workflow run ID is not part of a resource's identity.
+
+Distinguish the address from the external object it selects. `File` uses the
+key as a path on a particular SSH target. `ZitadelOidcApp` resolves a project
+and application on a particular API instance. A key alone cannot tell us which
+server to contact or whether an application with the same name has been
+recreated. Use stable keys and do not reuse an address for a different target.
+
+Managing a property of an object does not imply ownership of the whole object.
+Two examples use the same `SystemdUnit` model:
+
+- [`journaldUnit`](../src/app/machine/units.ts) declares that
+  `systemd-journald.service` should be running on `athena`. The OS supplies the
+  unit file. The workflow neither supplies content nor manages enablement.
+  Withdrawing this assertion does not mean “stop journald”.
+- [Grafana](../src/app/grafana/container.ts) supplies `grafana.container`,
+  enables it and requests a running service. The Quadlet source, generated
+  `grafana.service` and enablement links are related. The database, mounted
+  secrets and networks are separate resources, not artifacts of the unit.
+
+### What to persist for management
+
+Keep the workflow's **claim** (owner, kind, resolved target, key and resource
+version) separate from its inspection snapshot. The owner is the workflow
+service and deployment target, not a particular run or parent workflow.
+
+The model supplies a validated **binding** at apply time:
+
+- **External**: the workflow manages an assertion, not the underlying object.
+  Journald is external even if apply started it.
+- **Owned**: record exactly which artifacts may be removed. Use a minimal,
+  typed `destroySpec` projection when the key and target are insufficient:
+  for example, the Quadlet source path, generated service and enablement links,
+  or a Zitadel organization, project ID and application ID.
+
+Use the key directly where sufficient, such as a canonical file path, but
+also retain the evidence needed to detect replacement (a provider ID or a
+verified file fingerprint, for example). Never rebuild a spec from a snapshot
+or ask the workflow to supply deletion coordinates. A path alone is not proof
+of ownership. Unknown ownership blocks cleanup; it is not an external binding.
 
 ## Restate resource definition API
 
-Restate resource objects use `defineModel` from `src/lib/model.ts`. `refresh`
-and `apply` are required top-level lifecycle handlers, `destroy` is optional
-and top-level when the resource supports it. Put additional handlers under
-`methods`.
+`defineModel` creates a virtual object. `name` is the Restate service name;
+`spec` is the Zod schema for desired state. `refresh` and `apply` are required;
+`destroy` is optional. Put domain-specific handlers under `methods`. The names
+`refresh`, `apply`, `destroy` and `status` are reserved.
+
+A workflow addresses the resource by key and supplies an explicit spec:
 
 ```ts
-export const file = defineModel({
-  name: "File",
-  spec: FileSpecSchema,
-  snapshotSpec: ({ content, ...spec }) => ({
-    ...spec,
-    contentDigest: sha256(content),
-  }),
-  snapshotError: (error, spec) => modelErrorMessage(error, [spec.content]),
-  description: "File resource kind",
-  metadata: { owner: "lab" },
-  refresh: {
-    handler: async ({ ctx, key, spec }) => ({
-      converged: true,
-      observed: { digest: "..." },
-    }),
-  },
-  apply: {
-    args: FileApplyArgsSchema,
-    handler: async ({ ctx, key, spec, args }) => ({ changed: false }),
-  },
-  destroy: {
-    handler: async ({ ctx, key, spec }) => ({ destroyed: true }),
-  },
-  methods: {
-    render: {
-      handler: async ({ ctx, key, spec }) => ({ digest: "..." }),
-    },
-  },
+await ctx.objectClient(systemdUnit, journaldUnit.key).apply({
+  spec: journaldUnit.spec,
+  action: "restart",
+  force: true,
 });
 ```
 
-- `name` supplies the Restate object name.
-- `spec` is the Zod schema of the desired resource spec. Every method receives
-  the validated spec, so desired state and destroy guards live in one place.
-  If a resource uses worker-local inputs, `resolveSpec` can resolve them once
-  for apply (including its post-apply refresh) or refresh. Use `ctx.run` for
-  the read so replay sees the same input. Its result is used for snapshots;
-  destroy and custom methods still receive the declared spec.
-- `snapshotSpec` returns a safe projection for indefinite object-KV retention.
-  Raw file/unit content, credentials, and other secrets must be omitted or
-  replaced by digests. `snapshotApplyResult` can project sensitive apply
-  results, and `snapshotError` must redact sensitive failure text.
-- `refresh` reads actual remote state without mutating it and returns
-  `{ converged, observed }`; `apply` converges the resource; `destroy` is
-  optional. Custom handlers live under `methods`.
-- `description`/`metadata`/`options` are forwarded to the Restate object and
-  handlers as appropriate.
+Handlers receive `{ ctx, key, spec, args }`. The wire input is strictly
+validated as `{ spec, ...args }`. A method declares its own `args` schema;
+without one it has no `args`. The generated `status` handler needs no spec.
+`description`, `metadata` and `options` configure the Restate object and its
+handlers, not the desired state of a particular instance.
 
-Each method receives `{ ctx, key, spec, args }`. `ctx` is the Restate object
-context, `key` is the resource identity, `spec` is the validated desired spec,
-and optional `args` contain per-invocation controls such as `allowRecreate`.
-The Restate input is `{ spec, ...args }`, validated strictly.
+## `apply`: reconcile a declaration
 
-### Persistent resource snapshots
+Reconcile only the properties the caller declared. Return a typed result that
+distinguishes an actual change from an already satisfactory target. The
+wrapper calls the refresh implementation directly with the same resolved spec
+after mutation. Calling the same exclusive object through a Restate client
+would deadlock.
 
-Every refresh or apply writes `resource/current`, a versioned snapshot with:
+Put durable intent in `spec` and invocation-specific controls in method
+arguments. For `SystemdUnit`, omitting `enabled` or `state` leaves that
+property unmanaged. `enabled: false` means ensure disabled; `state: "stopped"`
+means ensure inactive. Neither means “skip this step”. A restart is a one-time
+action. `force` allows that action even if the definition did not change;
+it does not authorize deleting the unit.
 
-- `desired`: the safe spec projection, its digest, and the time it was
-  evaluated. This is the last requested desired state, not proof of a
-  successful apply and never an implicit input to a later apply.
-- `observation`: resource-specific observed data, convergence, observation
-  time, and the desired-spec digest it describes. A digest mismatch marks the
-  observation as stale after a newer spec or failed operation.
-- `lastApply`: success/failure, completion time, and the projected result or
-  sanitized error. Apply success alone is not convergence: the wrapper invokes
-  the refresh implementation directly after mutation and records that actual
-  post-apply observation. It must not call the same exclusive object through
-  Restate, which would deadlock.
+### Claims and partial progress
 
-Refresh and apply are exclusive because they write state. The generated
-`status` handler is shared and returns the latest snapshot without remote I/O.
-A refresh failure leaves the previous observation and its original timestamp;
-an apply failure preserves that observation while recording the new desired
-spec and sanitized failure. Successful destroy clears only `resource/current`,
-leaving resource-specific state such as Caddy's render/deployment records
-untouched. Invocation history remains the audit trail.
+Check the owner, resolved target and expected version in the exclusive handler
+before side effects. Reserve the identity during work so a competing writer
+cannot take over after a partial failure. Allow standalone use of unclaimed
+resources. Reject a different target at the same address and collisions with
+another resource's internal artifacts.
 
-Virtual-object state is retained indefinitely, unlike retained invocation
-history. Do not persist raw specs or errors without considering secret
-exposure. Existing objects appear after their first refresh or apply following
-rollout.
+A managed apply declares the resource even on a no-op. Record repeated calls
+once, at first dispatch. An existing object matching the spec does not by
+itself confer deletion rights: require evidence of creation or explicit
+adoption of its exact identity before recording it as owned.
 
-List the live inventory without a separate registry or out-of-band object keys:
+Distinguish the declaration from convergence. If post-apply refresh reports
+drift, keep the claim and report `converged: false`; do not promote that run
+as a complete cleanup baseline. On failure, cancellation or an uncertain
+remote outcome, retain provisional work for reconciliation. Never discard a
+previous binding merely because a later apply omitted a managed property.
+
+### `allowRecreate`: destructive replacement
+
+Prefer in-place convergence. A model that needs to destroy and recreate an
+object to satisfy a spec must identify that drift **before** destructive work
+and require explicit `allowRecreate` consent on that apply, defaulting to
+`false`. This is a design rule for replacement-capable models, not a flag
+provided by `defineModel` to every kind.
+
+Without consent, report why replacement is required and the old and desired
+identities where safe. With consent, record the replacement and surface any
+failure during removal or creation. Consent does not force replacement when an
+in-place update is possible. A model may reject an unsupported change outright:
+`PostgresDatabase` rejects an encoding change rather than dropping data.
+
+Changing a Restate key addresses a **different** instance. Applying
+`new.service` cannot infer that it replaces `old.service`. Do not search for a
+similar resource and delete it. A domain operation that preserves data, such
+as a database rename, is different from dropping and recreating a database.
+
+## `refresh`: observe the target
+
+Read the target without mutating it. Return `{ converged, observed }` for the
+declared properties. Distinguish a confirmed missing object from a failed
+probe. Preserve the previous observation and timestamp on failure. The handler
+is exclusive because it writes an inspection snapshot, not because it claims
+the resource. Never acquire, transfer or expand deletion rights on refresh.
+
+## `status`: read the snapshot
+
+The generated shared handler returns `resource/current` without remote I/O.
+It may be stale or absent. Use `refresh` for a current observation. Workflow
+membership and pending cleanup belong to the owner, not to this snapshot.
+
+## `destroy`: ensure owned artifacts are absent
+
+Destroy is **not the inverse of apply**. Removing an owned file means that
+file is gone, not that its previous bytes have been restored. Destroying a
+Quadlet means its owned runtime, enablement links and source are gone, not
+that every effect of running the service has been undone. Never delete its
+mounted data, credentials or shared network by implication.
+
+Implement one postcondition per kind. Only expose destroy when the model can
+both achieve and verify that postcondition. The current wrapper takes a spec
+and clears the snapshot on a normal handler return; that alone is not evidence
+of deletion. Managed cleanup must instead follow this contract:
+
+1. In the exclusive handler, validate the reviewed action, claim, target,
+   version, binding and current policy. Reject stale requests, identity reuse
+   and aliases of another live resource before mutation.
+2. Inspect the exact artifacts. If all are already absent, return
+   `alreadyAbsent`. If present, check live consumers and prerequisites. Do not
+   assume a successful preview or reverse workflow order still proves safety.
+3. Remove only the bound artifacts. Check each operation, including stop and
+   disable before unlinking a unit. Never cascade to dependents.
+4. Verify absence. Only `removed` or `alreadyAbsent` completes destroy. Clear
+   the claim and current snapshot on success, retaining a versioned receipt
+   so a retry after an interrupted owner checkpoint cannot delete a successor.
+
+### Blockers, errors and retries
+
+```ts
+type DestroyResult =
+  | { outcome: "removed" }
+  | { outcome: "alreadyAbsent" }
+  | { outcome: "blocked"; reason: string };
+```
+
+Return `blocked` for a known unmet prerequisite, such as a live consumer or
+identity mismatch. Explain how to resolve it. Throw on inspection, removal or
+verification errors, including uncertain results. Identify the failed step and
+any partial effects. Neither path may clear state.
+
+Keep the claim, binding, snapshot and pending work on a blocker or failure.
+Report the resource identity, action, safe reason and known consumer names in
+the result and journal. Do not expose credentials, raw command output or
+secret-bearing specs. On retry, check the same identity and resume from
+observed state. A failed probe is never `alreadyAbsent`.
+
+For example, **`podman secret rm` can succeed while the secret is in use**.
+[Podman copies the value at container creation](https://docs.podman.io/en/latest/markdown/podman-secret-rm.1.html).
+An existing container can keep working while its next recreation fails. Check
+running and stopped containers, pods and installed Quadlet/systemd definitions
+before removal. If inspection cannot complete, fail without removing anything.
+Check the removal result and verify absence by identity.
+
+```text
+BLOCKED  PodmanSecret/athena/db-password  referenced by grafana.container
+         Remove or update the consumer, redeploy it, then retry cleanup.
+```
+
+There is no generic `--force`. Approval authorizes the listed action, not
+breaking consumers, ignoring failed commands or bypassing domain invariants.
+
+## `forget`: end management without touching the target
+
+Forget is a framework operation, not a special result from a model's destroy
+handler. Validate the owner and version, retire the claim and current snapshot,
+and record `forgotten`. Do not run remote commands or assert absence. Stop
+declaring the resource first or a later apply can manage it again.
+
+The model defines the binding and whether it supports removal. During prune
+or workflow destroy the owner uses these rules:
+
+- **External** → forget the assertion. A present-only `AptPackages` declaration
+  does not own the packages. Forget leaves them installed. Uninstalling a
+  package would be a separate explicit operation with dependency checks.
+- **Owned** → destroy if supported, otherwise report `blocked`. Never fall
+  back to forget on an error.
+- **Unknown or protected** → block both actions until resolved. Do not infer
+  consent from a missing handler, an omitted flag or an old snapshot.
+
+### Standalone owner `forget` (follow-up)
+
+To retain a managed database or take over cleanup after a broken destroy,
+ask the workflow owner to forget one resource by kind, key and generation.
+This is an immediate handoff, not a change to a future prune action. It can
+remove an active entry or any pending entry, including a blocked queue head.
+
+Validate the recorded claim, target, protections and version, not the live
+artifact. An unreachable host must not prevent handoff. Serialize with owner
+operations, checkpoint the model's `forgotten` receipt, remove the inventory
+entry, advance the generation and audit the handoff. Leave other entries in
+order. Never clear just the model's state behind the owner's back.
+
+Like `terraform state rm`, this changes management, not the declaration. A
+later apply tries to create the resource again if absent and may fail if it
+still exists. It cannot silently reclaim a retained artifact.
+
+## Custom methods: actions with different outcomes
+
+Use a named operation when the intended result is neither absence nor ending
+management. A PostgreSQL database can be dropped (`destroy`) or left intact
+and unmanaged (`forget`). A rename preserves the database under a new name:
+if needed, implement it as an explicit migration that verifies and updates
+the binding, not `destroy({ renameTo })`. A handoff after rename is a separate
+forget. Likewise, restoring a previous Caddy configuration is rollback, not
+successful deletion of the active configuration.
+
+Custom methods are exclusive by default. Apply the same ownership checks to
+mutations as to `apply`. Use `kind: "shared"` only for concurrent reads that
+do not write object state. Rendering or inspecting a resource never declares it.
+
+## Persistent resource snapshots
+
+`refresh` and `apply` write `resource/current` in the object's KV state:
+
+- `desired` contains the safe spec projection, a spec digest and the evaluation
+  time. It is the last request, not proof of a successful apply or an implicit
+  input to another operation.
+- `observation` contains observed data, convergence, observation time and the
+  digest of the spec evaluated. A different digest identifies an observation
+  of an older request.
+- `lastApply` records success or failure, completion time and a projected
+  result or sanitized error. A successful apply can have `converged: false`.
+
+A failed apply can leave remote changes even though the snapshot records
+failure. Other KV, such as Caddy render and deployment records, remains under
+the model's control.
+
+Inspect the snapshots through the Restate admin SQL interface:
 
 ```sql
 SELECT service_name, service_key, value_utf8
@@ -469,26 +296,222 @@ FROM state
 WHERE key = 'resource/current';
 ```
 
-A separate catalog is justified only for an ingress-facing inventory without
-the admin API or richer indexing; a single global catalog object would add a
-hot key and cross-object consistency concerns.
+This lists inspected instances, not the resources owned by a workflow. Reads,
+failed attempts and model-internal calls can all produce snapshots. Never use
+this query to decide what a workflow may delete.
 
-`methods` must not redefine `refresh`/`apply`/`destroy`/`status`; the helper
-rejects those reserved names. Resource handlers keep remote observation,
-durable `ctx.run` boundaries, and destructive-operation policy local.
+### Safe persistence and replay
 
-## Definition of done for a new model type
+Object KV is retained indefinitely. Require `snapshotSpec` to project only
+safe fields. For example, [`File`](../src/resource/file.ts) retains a content
+digest rather than the content. Use `snapshotApplyResult` for sensitive result
+fields and `snapshotError` to sanitize diagnostics. Keep credentials and raw
+secret-bearing content out of observations, logs and errors as well.
 
-- The type name identifies a stable resource contract.
-- Existing registry and local models were searched and considered.
-- The model owns one clear resource identity and lifecycle.
-- Global arguments, method arguments, resources, and errors are typed.
-- Declarative convergence is separated from imperative actions.
-- Destructive replacement is impossible by default and gated explicitly when
-  applicable.
-- Remote transport is delegated to the repository's chosen adapter/model.
-- Secrets are excluded from persisted and diagnostic data.
-- At least one plausible alternative boundary was rejected in writing.
-- Pure logic tests, fake-context tests, and a real smoke scenario exist where
-  the model performs remote work.
-- The manifest, model catalog, workflows, and design documentation agree.
+Use `resolveSpec` for worker-local inputs such as a repository file. Read them
+inside `ctx.run` so replay sees the same result. Apply and its post-apply
+refresh share the resolved spec. Standalone refresh resolves it again;
+destroy and custom methods receive the declared spec. A snapshot is not a
+backup of the original input.
+
+Resolve secret references inside the activity that consumes them. Never return
+plaintext from `ctx.run`: the result is journaled even if the snapshot omits
+it. Use the [`Ssh` model](./remote-execution.md) for host operations. The
+connection profile supplies authentication and privilege; the domain model
+supplies resource paths, commands and interpretation of exit codes. Distinguish
+an expected not-found result from a failed or inconclusive probe.
+
+## Workflows and dependencies
+
+A workflow owns ordering, fan-out, readiness checks and cross-resource data
+flow. Await a prerequisite before applying its consumer. Run only independent
+branches concurrently. An earlier call is not necessarily a dependency, and a
+dependency does not imply permission to delete the prerequisite.
+
+For example, [`AppGrafana`](../src/app/grafana/workflow.ts) uses the OIDC
+client ID to build its configuration and applies both Podman secrets before
+starting the Quadlet. Applying the same unit again to restart it acts on the
+same instance. A secret may still have other consumers even after Grafana has
+stopped.
+
+Keep implementation artifacts inside their parent model. `SystemdUnit` uses
+`File` to install a unit source; `CaddyConfig` uses `File` to stage a candidate
+configuration. These are not additional workflow declarations. The model must
+know which artifacts it manages and distinguish them from resources it merely
+references.
+
+### Refactoring with `adoptFrom` (follow-up)
+
+Initially, reject every competing workflow. Moving code into a helper or
+calling a workflow from a different parent does not change its owner. Renaming
+the workflow service does. The planned `defineWorkflow` option
+`adoptFrom?: string[]` defaults to `[]` and names previous workflow services
+whose claims this workflow may take over during a refactor.
+
+For example, when splitting database management out of `AppGrafana`, use
+these options on the new workflow:
+
+```ts
+const options = {
+  name: "AppGrafanaDatabase",
+  adoptFrom: ["AppGrafana"],
+};
+```
+
+Move the database and role declarations into the new workflow. Its first
+apply takes over those two claims, even if neither object needs a change.
+The Quadlet and secrets stay with `AppGrafana`. A rename works the same way;
+for a merge, list each source service. Check both inventories after applying
+on every target, then remove `adoptFrom` from source control.
+
+- Only direct managed `apply` calls can transfer a claim. Reads, cleanup,
+  child invocations and model-internal writes cannot. Unclaimed resources
+  follow normal creation and adoption rules. Unlisted owners still conflict.
+- Match the same kind, key and resolved deployment target. This transfers
+  management, not the remote object's identity. Preserve its binding, history
+  and protections. It does not authorize replacement or confer new deletion
+  rights over an external assertion.
+- Transfer exclusive authority to `name` before remote mutation. Remove the
+  entry from the previous owner's active or pending inventory, record it in
+  the destination run and invalidate both generations. Leave untouched entries
+  with their original owner, including any unrelated pending cleanup.
+- Reject stale writers and cleanup requests, including those from the old
+  owner. An interrupted transfer must be recoverable without two writers or
+  an unclaimed interval. Block cleanup of uncertain transfers until resolved.
+
+### Prune and workflow retirement
+
+Only a complete, converged run can promote a new active list. Missing
+declarations become pending; reappearing declarations cancel their pending
+entries. An incomplete run freezes cleanup until reconciled. **Apply never
+prunes.** Child workflows keep independent inventories.
+
+Owner `status` shows the ordered pending actions and a monotonically increasing
+integer `generation`. `prune({ generation })` processes that whole FIFO queue,
+oldest batch first, each batch in reverse order of first dispatch. There is no
+separate preview or caller-supplied list. Serialize operations per owner and
+reject a missing or stale generation before doing any work. Check it once at
+entry; each new run or inventory change, including each successful dequeue,
+advances it for the next invocation. Still check each model's binding and
+version before mutation.
+
+Process one entry at a time. Durably remove the head only after `removed`,
+`alreadyAbsent` or an approved `forget` receipt. On a blocker or execution
+error, stop with that entry still first. Report completed actions, the reason,
+the remaining queue and its current generation. Untouched entries are simply
+pending, not a separate `deferred` state. Fix the problem and call `prune`
+again with the current generation. No rollback or separate retry operation.
+
+For example, if the Quadlet is removed but its secret still has a consumer,
+`[Quadlet, Secret, Database]` becomes `[Secret, Database]`. The database was
+never called. Retry starts at the secret.
+
+Workflow destroy covers pending entries followed by active declarations in
+reverse order of first dispatch. It never traverses children. Its confirmation
+interface is a workflow decision, not part of the model contract.
+
+### Existing protections and overrides
+
+`preventDestroy` in a spec and `allowDestroy` on a destroy call currently
+guard explicit removal, not replacement during apply. Keep those checks on
+existing paths until guarded cleanup replaces them. Do not synthesize
+`allowDestroy: true` or let a direct call bypass ownership checks.
+
+Migrate from actual managed applies, not a scan of `resource/current`.
+Preserve the effective old protection, including kind defaults. If the old
+policy or binding is uncertain, block retirement. To retire a protected
+resource, have the operator explicitly review and migrate that exact binding
+and version, reconcile it under its owner, then inspect owner status again. A
+routine reapply or a missing field must not lift protection. Retire the old
+flags only after migration; permanent invariants such as the bootstrap
+database restriction remain.
+
+An exceptional operator mutation outside the owner must be explicit and
+audited. Advance the resource version and freeze cleanup until the owner
+reconciles. An override neither transfers ownership nor grants deletion rights.
+
+## Domain examples
+
+### Systemd and Quadlet
+
+[`SystemdUnit`](../src/resource/systemd/unit.ts) handles raw units and Quadlet
+sources. A key can be a unit name or an absolute source path. A named raw
+unit maps to `/etc/systemd/system`; a named Quadlet maps to
+`/etc/containers/systemd`. The generated service name may differ from the
+source: `ingress.network` becomes `ingress-network.service`. Use the model's
+mapping and any `serviceUnit` override rather than guessing from the suffix.
+Quadlet enablement also depends on the source's `WantedBy` targets.
+
+### PostgreSQL and Podman secrets
+
+`PostgresRole` manages a cluster role and its password. `PostgresDatabase`
+manages a logical database owned by one login role. When changing owners it
+reassigns objects owned by the previous owner in that database before changing
+the database owner. It does not rewrite unrelated ownership or ACLs. Dropping
+a role does not implicitly drop its objects. The bootstrap `postgres` database
+cannot be destroyed through the model.
+
+[`AppPostgres`](../src/app/postgres/workflow.ts) waits for the container's
+readiness gate before adopting the bootstrap role and database. Container
+environment variables initialize an empty cluster; the role model converges
+live passwords. A `PodmanSecret` may use the same credential reference, but
+neither model owns the other or the credential in the vault. Applying the
+secret replaces its Podman value; [only newly created containers pick it
+up](https://docs.podman.io/en/latest/markdown/podman-secret-create.1.html).
+Refresh checks existence, not password equality.
+
+### Valkey
+
+[`AppValkey`](../src/app/valkey/workflow.ts) prepares persistent storage and
+the private network, starts the container, converges the default ACL user and
+checks readiness. `ValkeyUser` manages one ACL user. The model authenticates
+over the container-local Unix socket, compares password hashes and persists
+ACL changes with `ACL SAVE`. The administrative `default` user cannot be
+destroyed through the model.
+
+The data-directory unit bootstraps `/srv/persistent/valkey/data/users.acl`
+only when missing. Rotating the administrative credential requires coordinating
+the vault value, the bootstrap ACL and the running container's health check.
+Deleting that file also discards other persisted ACL entries; the bootstrap
+creates only the default user.
+
+Allocate database 0 to administration and 1–15 to consumers. Wire the selected
+index into each application. This convention separates keyspaces, not access:
+Valkey cannot restrict `SELECT` to one index per user. A shared password plus
+different database numbers would couple credential rotation and permit access
+to other consumers' data. Use separate ACL users and appropriate permissions.
+
+## Definition of done for a new model
+
+- Document the identity, target, managed properties, artifacts and lifecycle.
+  Explain why an existing kind cannot express the contract.
+- Validate specs and method arguments before remote work. Keep observation,
+  convergence and one-time actions distinguishable in typed results.
+- Define safe snapshot projections and actionable errors. Document what can
+  be removed and how to distinguish absence, drift and inspection failure.
+- Test pure state and command construction, then the model against a fake
+  transport or context. Cover no-op, in-place change and failure paths. For
+  replacement, cover refusal before mutation, consent, and failures during
+  both removal and creation.
+  For cleanup, cover stale identity, consumers, failed probes, partial
+  removal, already absent, retry after reassignment and non-mutating forget.
+- Register the model, exercise it through a real workflow on a suitable target
+  and keep the documented contract consistent with the observable behavior.
+
+## Design references
+
+- **Terraform**: [resource identity](https://developer.hashicorp.com/terraform/plugin/framework/resources/identity)
+  separates a remote object from its configuration address.
+  [`terraform state rm`](https://developer.hashicorp.com/terraform/cli/commands/state/rm)
+  relinquishes management without deletion. [Moved blocks](https://developer.hashicorp.com/terraform/language/modules/develop/refactoring)
+  inspire declaring a migration alongside the refactor; `adoptFrom` changes
+  the workflow owner, not the resource address.
+- **Kubernetes**: [spec and status](https://kubernetes.io/docs/concepts/overview/working-with-objects/),
+  [names and UIDs](https://kubernetes.io/docs/concepts/overview/working-with-objects/names/)
+  and [finalizers](https://kubernetes.io/docs/concepts/overview/working-with-objects/finalizers/)
+  distinguish intent from observation, name from incarnation, and a deletion
+  request from completed cleanup. We do not require a continuous controller.
+- **Google API Improvement Proposals**: [AIP-121](https://google.aip.dev/121)
+  starts with resources and relationships, [AIP-128](https://google.aip.dev/128)
+  covers declarative reconciliation, and [AIP-135](https://google.aip.dev/135)
+  describes deletion by identity, preconditions and missing resources.
