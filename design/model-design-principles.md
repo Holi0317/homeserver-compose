@@ -214,6 +214,10 @@ running and stopped containers, pods and installed Quadlet/systemd definitions
 before removal. If inspection cannot complete, fail without removing anything.
 Check the removal result and verify absence by identity.
 
+The current `PodmanSecret` guard checks the SSH profile's Podman store and
+systemd scope. It refuses deletion if a consumer's secret references cannot be
+verified, for example an opaque Kubernetes manifest or dynamic Podman arguments.
+
 ```text
 BLOCKED  PodmanSecret/athena/db-password  referenced by grafana.container
          Remove or update the consumer, redeploy it, then retry cleanup.

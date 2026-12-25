@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
@@ -13,13 +14,17 @@ import { sshTarget } from "../ssh/service.ts";
  * the Podman secret ID, never the resolved value, is returned.
  */
 
-const PREVENT_DESTROY_DEFAULT = false; // value is recoverable from the store
+const DESTROY_SCRIPT = readFileSync(
+  new URL("./destroy-secret.py", import.meta.url),
+  "utf8",
+);
 
 export const PodmanSecretSpecSchema = z.strictObject({
   secretRef: SecretRefSchema,
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  preventDestroy: z.boolean().optional(),
+  // The value is recoverable from the secret store.
+  preventDestroy: z.boolean().default(false),
 });
 
 export type PodmanSecretSpec = z.input<typeof PodmanSecretSpecSchema>;
@@ -86,15 +91,19 @@ export const podmanSecret = defineModel({
 
   destroy: {
     handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
-      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
-      if (prevent) {
+      if (spec.preventDestroy) {
         throw new TerminalError(`destroy prevented for ${key}`);
       }
-      const target = sshTarget(ctx, spec.ssh);
-      await target.exec({
-        command: ["podman", "secret", "rm", "--", key],
-        okExitCodes: "any",
+      const result = await sshTarget(ctx, spec.ssh).exec({
+        command: { script: DESTROY_SCRIPT },
+        shell: { shell: "python", env: { PODMAN_SECRET_NAME: key } },
+        okExitCodes: [0, 1],
       });
+      if (result.exitCode !== 0) {
+        throw new TerminalError(
+          `cannot destroy Podman secret ${key}: ${result.stderr.trim()}`,
+        );
+      }
       return { destroyed: true };
     },
   },
