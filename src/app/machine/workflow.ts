@@ -41,7 +41,7 @@ export const machine = restate.workflow({
       const id = (child: string) => `${input.runId}/${child}`;
       await ctx.workflowClient(machineBootstrap, id("bootstrap")).run({});
 
-      await Promise.all([
+      await restate.RestatePromise.all([
         ctx.workflowClient(machineStorage, id("storage")).run({}),
         ctx.workflowClient(appCaddy, id("caddy")).run({
           restartContainer: false,
@@ -51,7 +51,7 @@ export const machine = restate.workflow({
         ctx.workflowClient(appVictoriaMetrics, id("victoriametrics")).run({}),
       ]);
 
-      await Promise.all([
+      await restate.RestatePromise.all([
         ctx.workflowClient(appZitadel, id("zitadel")).run({}),
         ctx.workflowClient(appVictoriaLogs, id("victorialogs")).run({}),
         ctx.workflowClient(appNextcloud, id("nextcloud")).run({}),
