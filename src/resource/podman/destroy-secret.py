@@ -1,8 +1,7 @@
-"""Check the local Podman store and installed unit definitions before removal.
+"""Reconcile secrets and guard removal in the local Podman store."""
 
-Only safe diagnostics leave the host. Inspect data and unit files can contain
-credentials even when they do not reference the secret being removed.
-"""
+# Only safe diagnostics leave the host. Inspect data and unit files can
+# contain credentials even when they do not reference the managed secret.
 
 from __future__ import annotations
 
@@ -23,11 +22,20 @@ class DestroyError(Exception):
     pass
 
 
-def command(stage: str, *argv: str, ok: tuple[int, ...] = (0,)) -> subprocess.CompletedProcess[str]:
+class Blocked(DestroyError):
+    pass
+
+
+def command(
+    stage: str, *argv: str, ok: tuple[int, ...] = (0,), inherit_stdin: bool = False,
+) -> subprocess.CompletedProcess[str]:
+    if argv[0] == "podman":
+        # Consumer checks cover this host and user, never a remote Podman API.
+        argv = ("podman", "--remote=false", *argv[1:])
     try:
         result = subprocess.run(
             argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, check=False,
+            stdin=None if inherit_stdin else subprocess.DEVNULL, text=True, check=False,
         )
     except (OSError, UnicodeError) as error:
         raise DestroyError(f"{stage} failed") from error
@@ -68,7 +76,7 @@ class Secret:
 
     def check(self, reference: str, consumer: str) -> None:
         if self.matches(reference):
-            raise DestroyError(f"in use by {consumer}; remove or update the consumer first")
+            raise Blocked(f"in use by {consumer}; remove or update the consumer first")
 
     def check_option(
         self, option: str, consumer: str, *, unit: bool = False,
@@ -260,19 +268,65 @@ def check_units(secret: Secret) -> None:
                     raise DestroyError(f"cannot inspect unit {path}") from error
 
 
-def destroy(name: str) -> None:
-    def exists(stage: str) -> bool:
-        return command(stage, "podman", "secret", "exists", "--", name, ok=(0, 1)).returncode == 0
+def store_identity() -> str:
+    # Libpod's secret manager uses <graphRoot>/secrets. Resolve aliases in
+    # the store path and include the EUID used by both Podman and systemd.
+    root = command(
+        "identify Podman store", "podman", "info", "--format", "{{.Store.GraphRoot}}",
+    ).stdout.rstrip("\n")
+    if not os.path.isabs(root) or any(ord(c) < 32 for c in root):
+        raise DestroyError("Podman did not report an absolute storage root")
+    return f"{os.geteuid()}:{Path(root, 'secrets').resolve()}"
 
-    if not exists("check secret existence"):
-        return
+
+def exists(stage: str, reference: str) -> bool:
+    return command(stage, "podman", "secret", "exists", "--", reference, ok=(0, 1)).returncode == 0
+
+
+def identify(name: str) -> str | None:
+    if not exists("check secret existence", name):
+        return None
     try:
         row, = inspect("inspect secret identity", "secret", [name])
         identity = row["ID"]
-        if row["Spec"]["Name"] != name or not isinstance(identity, str) or not identity:
+        if row["Spec"]["Name"] != name or not re.fullmatch(r"[0-9a-f]{25}", identity):
             raise ValueError
+        return identity
     except (TypeError, ValueError, KeyError) as error:
         raise DestroyError("cannot confirm the exact secret identity") from error
+
+
+def check_store(expected_store: str) -> None:
+    if store_identity() != expected_store:
+        raise Blocked("Podman secret store changed; review the SSH profile and storage configuration")
+
+
+def apply(name: str, expected_store: str, expected_id: str | None) -> dict[str, object]:
+    check_store(expected_store)
+    if identify(name) != expected_id:
+        raise Blocked("Podman secret incarnation changed before apply")
+
+    # Without --replace, a new secret cannot overwrite a concurrently
+    # created one. Stdin flows directly to Podman and never enters diagnostics.
+    replace = ("--replace",) if expected_id else ()
+    identity = command(
+        "create secret", "podman", "secret", "create", *replace, "--", name, "-",
+        inherit_stdin=True,
+    ).stdout.strip()
+    if not re.fullmatch(r"[0-9a-f]{25}", identity):
+        raise DestroyError("Podman did not return a valid secret ID")
+    return {"secretId": identity, "created": expected_id is None}
+
+
+def destroy(name: str, expected_store: str, expected_id: str | None) -> dict[str, str]:
+    check_store(expected_store)
+    identity = identify(name)
+    if identity is None:
+        if expected_id and exists("check bound secret existence", expected_id):
+            raise Blocked("bound Podman secret ID still exists under a different name")
+        return {"outcome": "alreadyAbsent"}
+    if identity != expected_id:
+        raise Blocked("Podman secret incarnation changed; review the replacement before retiring")
 
     try:
         secret = Secret(name, identity)
@@ -281,9 +335,20 @@ def destroy(name: str) -> None:
     except (OSError, TypeError, ValueError, KeyError, AttributeError) as error:
         raise DestroyError("cannot complete the Podman or unit usage check") from error
 
+    check_store(expected_store)
+    if identify(name) != identity:
+        raise Blocked("Podman secret incarnation changed during consumer checks; retry retirement")
+    # Podman accepts names as well as IDs. Ensure the full ID argument still
+    # resolves to this secret before passing it to rm.
+    row, = inspect("confirm removal identity", "secret", [identity])
+    if row["ID"] != identity or row["Spec"]["Name"] != name:
+        raise Blocked("Podman did not resolve the bound secret ID exactly")
     command("remove secret", "podman", "secret", "rm", "--ignore", "--", identity)
-    if exists("verify secret absence"):
+    if store_identity() != expected_store:
+        raise DestroyError("Podman secret store changed after removal; cannot verify absence")
+    if exists("verify secret absence", identity) or exists("verify secret name absence", name):
         raise DestroyError("secret still exists after removal")
+    return {"outcome": "removed"}
 
 
 def report_failure(error: Exception) -> None:
@@ -307,7 +372,24 @@ def report_failure(error: Exception) -> None:
 
 if __name__ == "__main__":
     try:
-        destroy(os.environ["PODMAN_SECRET_NAME"])
+        name = os.environ["PODMAN_SECRET_NAME"]
+        action = os.environ["PODMAN_SECRET_ACTION"]
+        expected_store = os.environ.get("PODMAN_SECRET_STORE", "")
+        expected_id = os.environ.get("PODMAN_SECRET_ID") or None
+        if action == "probe":
+            store = store_identity()
+            identity = identify(name)
+            check_store(store)
+            result = {"store": store, "secretId": identity}
+        elif action == "apply":
+            result = apply(name, expected_store, expected_id)
+        elif action == "destroy":
+            result = destroy(name, expected_store, expected_id)
+        else:
+            raise DestroyError("invalid secret operation")
+        print(json.dumps(result))
+    except Blocked as error:
+        print(json.dumps({"outcome": "blocked", "reason": str(error)}))
     except Exception as error:
         report_failure(error)
         sys.exit(1)
