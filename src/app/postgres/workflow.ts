@@ -2,7 +2,7 @@ import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
 import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { database } from "./database.ts";
 import { dataDir } from "./data-dir.ts";

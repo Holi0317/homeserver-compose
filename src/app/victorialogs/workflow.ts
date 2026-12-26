@@ -1,6 +1,6 @@
 import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
-import { applyManagedFile as managedFile } from "../file.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { managedFile } from "../file.ts";
+import { unit } from "../unit.ts";
 import { configDir } from "./config-dir.ts";
 import { container } from "./container.ts";
 import { dataDir } from "./data-dir.ts";

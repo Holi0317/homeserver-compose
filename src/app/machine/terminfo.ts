@@ -1,7 +1,7 @@
 import * as restate from "@restatedev/restate-sdk";
 import type { FileResource } from "../../resource/file/service.ts";
 import type { WorkflowScope } from "../../runtime/workflow.ts";
-import { applyManagedFile as managedFile } from "../file.ts";
+import { managedFile } from "../file.ts";
 
 const ghosttyTerminfo = {
   key: "/usr/local/share/xterm-ghostty.terminfo",

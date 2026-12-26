@@ -6,7 +6,7 @@ import { zitadelOidcApp } from "../../resource/zitadel/oidc-app.ts";
 import { zitadelProject } from "../../resource/zitadel/project.ts";
 import { zitadelRole } from "../../resource/zitadel/role.ts";
 import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { dataDir } from "./data-dir.ts";
 import { adminGrant } from "./grant-admin.ts";

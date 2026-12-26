@@ -1,7 +1,7 @@
 import { caddyIngress, INGRESS_KEY } from "../../resource/caddy/config.ts";
 import { caddySite } from "../../resource/caddy/site.ts";
 import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { site } from "./site.ts";
 

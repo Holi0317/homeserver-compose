@@ -9,7 +9,7 @@ import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { site as grafanaSite } from "../grafana/site.ts";
 import { site as httpbinSite } from "../httpbin/site.ts";
 import { site as jellyfinSite } from "../jellyfin/site.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { unit } from "../unit.ts";
 import { site as zitadelSite } from "../zitadel/site.ts";
 import { cloudflareSecret } from "./cloudflare-secret.ts";
 import { configDir } from "./config-dir.ts";

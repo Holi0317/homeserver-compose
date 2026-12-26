@@ -1,6 +1,6 @@
 import { valkeyUser } from "../../resource/valkey/user.ts";
 import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
-import { applyUnit as unit } from "../unit.ts";
+import { unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { dataDir } from "./data-dir.ts";
 import { network } from "./network.ts";
