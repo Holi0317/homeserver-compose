@@ -1,6 +1,6 @@
-import * as restate from "@restatedev/restate-sdk";
-import { managedFile } from "../file.ts";
-import { unit } from "../unit.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
+import { applyManagedFile as managedFile } from "../file.ts";
+import { applyUnit as unit } from "../unit.ts";
 import { configDir } from "./config-dir.ts";
 import { container } from "./container.ts";
 import { dataDir } from "./data-dir.ts";
@@ -23,25 +23,20 @@ export interface RunSummary {
  * applied each quadlet with allowRecreate: false, so the port applies without
  * a forced restart and leaves container convergence to systemd.
  */
-export const appVictoriaMetrics = restate.workflow({
+export const appVictoriaMetrics = defineWorkflow({
   name: "AppVictoriaMetrics",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      await unit(ctx, network).apply({});
-      await unit(ctx, dataDir).apply({});
-      await unit(ctx, configDir).apply({});
-      const appliedScrapeConfig = await managedFile(ctx, scrapeConfig).apply();
-      const appliedContainer = await unit(ctx, container).apply({});
-      const appliedNodeExporter = await unit(ctx, nodeExporter).apply({});
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    await unit(scope, network);
+    await unit(scope, dataDir);
+    await unit(scope, configDir);
+    const appliedScrapeConfig = await managedFile(scope, scrapeConfig);
+    const appliedContainer = await unit(scope, container);
+    const appliedNodeExporter = await unit(scope, nodeExporter);
 
-      return {
-        scrapeConfigDigest: appliedScrapeConfig.digest,
-        containerChanged: appliedContainer.changed,
-        nodeExporterChanged: appliedNodeExporter.changed,
-      };
-    },
+    return {
+      scrapeConfigDigest: appliedScrapeConfig.digest,
+      containerChanged: appliedContainer.changed,
+      nodeExporterChanged: appliedNodeExporter.changed,
+    };
   },
 });
