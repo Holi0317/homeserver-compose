@@ -240,6 +240,7 @@ export const InventorySchema = z
     const names = new Set<string>();
     const publicHosts = new Set<string>();
     const tailnetHosts = new Set<string>();
+    const tailnetServices = new Set<string>();
     for (const site of inventory.sites) {
       if (names.has(site.name)) {
         context.addIssue({
@@ -269,7 +270,16 @@ export const InventorySchema = z
             message: `duplicate tailnet host ${site.tailnet.host}`,
           });
         }
+        const service = host.split(".", 1)[0];
+        if (!tailnetHosts.has(host) && tailnetServices.has(service)) {
+          context.addIssue({
+            code: "custom",
+            path: ["sites"],
+            message: `duplicate Tailscale Service svc:${service}`,
+          });
+        }
         tailnetHosts.add(host);
+        tailnetServices.add(service);
       }
     }
   });
