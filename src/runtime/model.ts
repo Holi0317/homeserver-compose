@@ -2,6 +2,19 @@ import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import {
+  createModelOwnership,
+  ManagedApplyInput,
+  OverrideInput,
+  RetirementInput,
+  type ClaimStatus,
+  type DestroyReceipt,
+  type ForgetReceipt,
+  HandoffInput,
+  type HandoffReceipt,
+  TransferInput,
+  type ModelOwnershipOptions,
+} from "./ownership.ts";
 
 export type ModelContext = Pick<restate.ObjectContext, "run">;
 
@@ -95,6 +108,12 @@ export type ModelMethodContext<
   /** Object key: the resource identity of this instance. */
   key: string;
   spec: Spec;
+  /** Populated by the runtime only for managed or privileged apply calls. */
+  management?: "managed" | "override";
+  /** Verified prior owned projection, for pinning the actual mutation. */
+  managedBinding?: unknown;
+  /** Apply only if the artifact is absent, as enforced by the model's write. */
+  createOnly?: true;
 } & ([Args] extends [ModelArgsSchema] ? { args: z.output<Args> } : unknown);
 
 /** Fields shared by every model method definition. */
@@ -223,6 +242,36 @@ type CustomHandlers<Spec extends z.ZodType, Methods> = [string] extends [
   ? unknown
   : { [K in keyof Methods]: CustomHandler<Spec, Methods[K]> };
 
+interface ManagedHandlers<Input, Result> {
+  applyManaged: (
+    ctx: restate.ObjectContext,
+    input: Omit<z.input<typeof ManagedApplyInput>, "input"> & { input: Input },
+  ) => Promise<{
+    result: Awaited<Result>;
+    converged: boolean;
+    claim: ClaimStatus;
+  }>;
+  overrideApply: (
+    ctx: restate.ObjectContext,
+    input: Omit<z.input<typeof OverrideInput>, "input"> & { input: Input },
+  ) => Promise<{ result: Awaited<Result>; claim: ClaimStatus }>;
+  ownershipStatus: (
+    ctx: restate.ObjectSharedContext,
+  ) => Promise<ClaimStatus | null>;
+  destroyManaged: (
+    ctx: restate.ObjectContext,
+    input: z.input<typeof RetirementInput>,
+  ) => Promise<DestroyReceipt>;
+  forgetManaged: (
+    ctx: restate.ObjectContext,
+    input: z.input<typeof RetirementInput>,
+  ) => Promise<ForgetReceipt>;
+  handoffManaged: (
+    ctx: restate.ObjectContext,
+    input: z.input<typeof HandoffInput>,
+  ) => Promise<HandoffReceipt>;
+}
+
 type ModelHandlers<
   Spec extends z.ZodType,
   RefreshOut extends ModelRefreshResult | Promise<ModelRefreshResult>,
@@ -231,6 +280,7 @@ type ModelHandlers<
   DestroyArgs extends ModelArgsSchema | undefined,
   DestroyOut,
   Methods,
+  DestroySpec extends z.ZodType,
 > = {
   refresh: RestateHandler<Spec, undefined, RefreshOut>;
   apply: RestateHandler<Spec, ApplyArgs, ApplyOut>;
@@ -240,9 +290,25 @@ type ModelHandlers<
 } & (DestroyOut extends DestroyAbsent
   ? unknown
   : { destroy: RestateHandler<Spec, DestroyArgs, DestroyOut> }) &
-  CustomHandlers<Spec, Methods>;
+  CustomHandlers<Spec, Methods> &
+  ([DestroySpec] extends [never]
+    ? unknown
+    : ManagedHandlers<EnvelopeInput<Spec, ApplyArgs>, ApplyOut>);
 
-const RESERVED_METHODS = ["refresh", "apply", "destroy", "status"] as const;
+const RESERVED_METHODS = [
+  "refresh",
+  "apply",
+  "destroy",
+  "status",
+  "applyManaged",
+  "overrideApply",
+  "ownershipStatus",
+  "destroyManaged",
+  "forgetManaged",
+  "handoffManaged",
+  "transferManaged",
+  "resolveManagedTarget",
+] as const;
 
 /**
  * Build the Restate input schema of one method: the strict spec envelope
@@ -285,7 +351,10 @@ type WrappedHandler = ExclusiveWrappedHandler | SharedWrappedHandler;
  * Invalid input is a permanent error: it must fail the invocation instead of
  * being retried forever.
  */
-function parseInput(schema: z.ZodObject<any, any>, input: unknown): unknown {
+function parseInput<T extends z.ZodType>(
+  schema: T,
+  input: unknown,
+): z.output<T> {
   const result = schema.safeParse(input);
   if (result.success) return result.data;
   const detail = result.error.issues
@@ -345,12 +414,20 @@ function toRestateHandler<
   Spec extends z.ZodType,
   Args extends ModelArgsSchema | undefined,
   Out,
->(spec: Spec, method: ModelMethod<Spec, Args, Out>): WrappedHandler {
+>(
+  spec: Spec,
+  method: ModelMethod<Spec, Args, Out>,
+  guard?: (ctx: restate.ObjectContext, spec: z.output<Spec>) => Promise<void>,
+): WrappedHandler {
   const prepared = prepareMethod(spec, method);
   return async (
     ctx: restate.ObjectContext | restate.ObjectSharedContext,
     input: unknown,
-  ) => await prepared.invoke(prepared.parse(ctx, input));
+  ) => {
+    const call = prepared.parse(ctx, input);
+    if (guard && method.kind !== "shared") await guard(call.ctx, call.spec);
+    return await prepared.invoke(call);
+  };
 }
 
 /**
@@ -398,14 +475,15 @@ export function defineModel<
   DestroyArgs extends ModelArgsSchema | undefined = undefined,
   DestroyOut = DestroyAbsent,
   PreparedSpec extends z.output<Spec> = z.output<Spec>,
+  DestroySpec extends z.ZodType = never,
 >(definition: {
   /** Restate object name. */
   name: Name;
   /** Zod schema of the desired resource spec. */
   spec: Spec;
-  /** Resolve worker-local inputs once for the apply/refresh lifecycle. */
+  /** Resolve safe worker-local or remote identity inputs before lifecycle effects. */
   resolveSpec?: (
-    ctx: ModelContext,
+    ctx: restate.ObjectContext,
     spec: z.output<Spec>,
   ) => Promise<PreparedSpec>;
   /** Safe spec projection persisted indefinitely in object KV. */
@@ -414,6 +492,13 @@ export function defineModel<
   snapshotApplyResult?: (result: Awaited<ApplyOut>) => unknown;
   /** Sanitize an apply failure before persisting it. */
   snapshotError?: (error: unknown, spec: NoInfer<PreparedSpec>) => string;
+  /** Opt in to guarded mutations and versioned retirement. */
+  ownership?: ModelOwnershipOptions<
+    NoInfer<PreparedSpec>,
+    NoInfer<Awaited<ApplyOut>>,
+    NoInfer<Awaited<RefreshOut>>,
+    DestroySpec
+  >;
   /** Human-readable description, forwarded to the Restate object. */
   description?: string;
   /** Arbitrary key/value metadata, forwarded to the Restate object. */
@@ -433,7 +518,15 @@ export function defineModel<
     ApplyOut
   >;
   /** Remove the resource owned by the model and its live snapshot. */
-  destroy?: ExclusiveModelMethod<Spec, DestroyArgs, DestroyOut>;
+  destroy?: ExclusiveModelMethod<
+    z.ZodType<NoInfer<PreparedSpec>>,
+    DestroyArgs,
+    DestroyOut
+  >;
+  /** Validate standalone destroy policy before resolving the target. */
+  validateDestroy?: (
+    input: ModelMethodContext<z.output<Spec>, NoInfer<DestroyArgs>>,
+  ) => void;
   /** Additional handlers of the resource. */
   methods?: Methods;
 }): restate.VirtualObjectDefinition<
@@ -445,7 +538,8 @@ export function defineModel<
     ApplyOut,
     DestroyArgs,
     DestroyOut,
-    Methods
+    Methods,
+    DestroySpec
   >
 > {
   const methods = definition.methods ?? ({} as Methods);
@@ -460,6 +554,19 @@ export function defineModel<
   const destroy = definition.destroy
     ? prepareMethod(definition.spec, definition.destroy)
     : undefined;
+  const ownership =
+    definition.ownership &&
+    createModelOwnership(definition.ownership, (ctx) =>
+      ctx.clear(RESOURCE_STATE_KEY),
+    );
+  const resolve = async (ctx: restate.ObjectContext, spec: z.output<Spec>) =>
+    definition.resolveSpec
+      ? await definition.resolveSpec(ctx, spec)
+      : (spec as PreparedSpec);
+  const guard =
+    ownership &&
+    (async (ctx: restate.ObjectContext, spec: z.output<Spec>) =>
+      await ownership.standalone(ctx, await resolve(ctx, spec)));
   const now = async (ctx: restate.ObjectContext) =>
     new Date(await ctx.date.now()).toISOString();
   const specDigest = (spec: PreparedSpec) =>
@@ -498,9 +605,7 @@ export function defineModel<
 
   const refreshHandler: ExclusiveWrappedHandler = async (ctx, input) => {
     const call = refresh.parse(ctx, input);
-    const spec = definition.resolveSpec
-      ? await definition.resolveSpec(ctx, call.spec)
-      : (call.spec as PreparedSpec);
+    const spec = await resolve(ctx, call.spec);
     const snapshot = await recordDesired(ctx, spec);
     const result = await refresh.invoke({ ...call, spec });
     ctx.set(
@@ -510,11 +615,11 @@ export function defineModel<
     return result;
   };
 
-  const applyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
-    const call = apply.parse(ctx, input);
-    const spec = definition.resolveSpec
-      ? await definition.resolveSpec(ctx, call.spec)
-      : (call.spec as PreparedSpec);
+  const applyAndObserve = async (
+    ctx: restate.ObjectContext,
+    call: ModelMethodContext<z.output<Spec>, ApplyArgs>,
+    spec: PreparedSpec,
+  ) => {
     const snapshot = await recordDesired(ctx, spec);
     try {
       const result = await apply.invoke({ ...call, spec });
@@ -534,7 +639,7 @@ export function defineModel<
             : result,
         },
       });
-      return result;
+      return { result, refreshed };
     } catch (error) {
       ctx.set(RESOURCE_STATE_KEY, {
         ...snapshot,
@@ -550,9 +655,83 @@ export function defineModel<
     }
   };
 
+  const applyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
+    const call = apply.parse(ctx, input);
+    const spec = await resolve(ctx, call.spec);
+    if (ownership) await ownership.standalone(ctx, spec);
+    return (await applyAndObserve(ctx, call, spec)).result;
+  };
+
+  const ownershipHandlers = ownership && {
+    applyManaged: async (ctx: restate.ObjectContext, input: unknown) => {
+      const request = parseInput(ManagedApplyInput, input);
+      const call = apply.parse(ctx, request.input);
+      const spec = await resolve(ctx, call.spec);
+      const { state, managedBinding, createOnly } = await ownership.start(
+        ctx,
+        spec,
+        request,
+      );
+      const { result, refreshed } = await applyAndObserve(
+        ctx,
+        { ...call, management: "managed", managedBinding, createOnly },
+        spec,
+      );
+      const claim = ownership.reconcile(
+        ctx,
+        state,
+        spec,
+        result,
+        refreshed,
+        refreshed.converged,
+      );
+      return { result, converged: refreshed.converged, claim };
+    },
+    overrideApply: async (ctx: restate.ObjectContext, input: unknown) => {
+      const request = parseInput(OverrideInput, input);
+      const call = apply.parse(ctx, request.input);
+      const spec = await resolve(ctx, call.spec);
+      const { claim, managedBinding } = await ownership.override(
+        ctx,
+        spec,
+        request,
+      );
+      const { result } = await applyAndObserve(
+        ctx,
+        { ...call, management: "override", managedBinding },
+        spec,
+      );
+      return { result, claim };
+    },
+    ownershipStatus: restate.handlers.object.shared(ownership.status),
+    destroyManaged: async (ctx: restate.ObjectContext, input: unknown) =>
+      await ownership.destroy(ctx, parseInput(RetirementInput, input)),
+    forgetManaged: async (ctx: restate.ObjectContext, input: unknown) =>
+      await ownership.forget(ctx, parseInput(RetirementInput, input)),
+    handoffManaged: restate.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (ctx, input: unknown) =>
+        await ownership.handoff(ctx, parseInput(HandoffInput, input)),
+    ),
+    transferManaged: restate.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (ctx, input: unknown) =>
+        await ownership.transfer(ctx, parseInput(TransferInput, input)),
+    ),
+    resolveManagedTarget: restate.handlers.object.exclusive(
+      { ingressPrivate: true },
+      async (ctx, input: unknown) =>
+        ownership.target(await resolve(ctx, apply.parse(ctx, input).spec)),
+    ),
+  };
+
   const destroyHandler: ExclusiveWrappedHandler = async (ctx, input) => {
     const method = destroy!;
-    const result = await method.invoke(method.parse(ctx, input));
+    const call = method.parse(ctx, input);
+    definition.validateDestroy?.(call);
+    const spec = await resolve(ctx, call.spec);
+    if (ownership) await ownership.standalone(ctx, spec);
+    const result = await method.invoke({ ...call, spec });
     ctx.clear(RESOURCE_STATE_KEY);
     return result;
   };
@@ -600,9 +779,13 @@ export function defineModel<
     ...Object.fromEntries(
       Object.entries(methods).map(([name, method]) => [
         name,
-        withHandlerOptions(method, toRestateHandler(definition.spec, method)),
+        withHandlerOptions(
+          method,
+          toRestateHandler(definition.spec, method, guard),
+        ),
       ]),
     ),
+    ...ownershipHandlers,
   };
 
   type Handlers = ModelHandlers<
@@ -612,7 +795,8 @@ export function defineModel<
     ApplyOut,
     DestroyArgs,
     DestroyOut,
-    Methods
+    Methods,
+    DestroySpec
   >;
 
   return restate.object<Name, Handlers>({

@@ -335,3 +335,328 @@ it("destroy clears only the standard live snapshot", async ({ expect }) => {
   });
   expect(ctx.state.has(RESOURCE_STATE_KEY)).toBe(false);
 });
+
+function managedFixture() {
+  const effects: unknown[] = [];
+  const remote = {
+    id: null as number | null,
+    applies: 0,
+    probes: 0,
+    removes: 0,
+    drift: false,
+    failApply: false,
+    failRemove: false,
+    inUse: false,
+  };
+  const spec = {
+    target: "server-a",
+    content: "sensitive-material",
+    preventDestroy: false,
+  };
+  const owned = defineModel({
+    name: "OwnedExample",
+    spec: z.strictObject({
+      target: z.string(),
+      content: z.string(),
+      preventDestroy: z.boolean().default(true),
+    }),
+    snapshotSpec: ({ target }) => ({ target }),
+    snapshotError: (error, { content }) => modelErrorMessage(error, [content]),
+    refresh: {
+      handler: async () => {
+        remote.probes++;
+        return { converged: !remote.drift, observed: { id: remote.id } };
+      },
+    },
+    apply: {
+      handler: async ({ spec, management, managedBinding }) => {
+        effects.push({ management, managedBinding });
+        remote.applies++;
+        const created = remote.id === null;
+        remote.id ??= remote.applies;
+        if (remote.failApply)
+          throw new TerminalError(`apply failed: ${spec.content}`);
+        return { created };
+      },
+    },
+    destroy: {
+      handler: async () => {
+        remote.id = null;
+        remote.removes++;
+        return { destroyed: true };
+      },
+    },
+    methods: {
+      reset: {
+        handler: async () => {
+          remote.id = null;
+        },
+      },
+    },
+    ownership: {
+      target: ({ target }) => target,
+      protect: ({ preventDestroy }) => preventDestroy,
+      destroySpec: z.strictObject({ id: z.int().positive() }),
+      check: async ({ destroySpec }) => {
+        if (remote.id !== null && remote.id !== destroySpec.id) {
+          throw new TerminalError("incarnation changed");
+        }
+      },
+      bind: ({ applied, refreshed, previous }) => {
+        const { id } = refreshed.observed;
+        return id !== null &&
+          (applied.created ||
+            (previous.kind === "owned" && previous.destroySpec.id === id))
+          ? { kind: "owned", destroySpec: { id } }
+          : { kind: "unknown" };
+      },
+      destroy: async ({ spec }) => {
+        if (remote.id === null) return { outcome: "alreadyAbsent" };
+        if (remote.id !== spec.id)
+          return { outcome: "blocked", reason: "incarnation changed" };
+        if (remote.inUse)
+          return { outcome: "blocked", reason: "consumer still attached" };
+        if (remote.failRemove) throw new TerminalError("remote removal failed");
+        remote.id = null;
+        remote.removes++;
+        return { outcome: "removed" };
+      },
+    },
+  });
+  const ctx = fakeContext("owned");
+  const model = modelRoutes(owned).object;
+  const owner = "WorkflowOne";
+  return {
+    effects,
+    remote,
+    spec,
+    ctx,
+    model,
+    owner,
+    request: { owner, target: spec.target, version: 1 },
+    apply: (expectedVersion: number | null, desired = spec) =>
+      model.applyManaged(ctx, {
+        owner,
+        expectedVersion,
+        input: { spec: desired },
+      }),
+  };
+}
+
+it("rejects competing, stale, wrong-target, and unscoped mutations before effects", async ({
+  expect,
+}) => {
+  const { ctx, model, spec, remote, request, apply } = managedFixture();
+  await apply(null);
+  await expect(
+    model.applyManaged(ctx, {
+      owner: "WorkflowTwo",
+      expectedVersion: request.version,
+      input: { spec },
+    }),
+  ).rejects.toThrow(/claimed by WorkflowOne/);
+  await expect(apply(null)).rejects.toThrow(/stale resource version/);
+  await expect(apply(1, { ...spec, target: "server-b" })).rejects.toThrow(
+    /target/,
+  );
+  await expect(model.apply(ctx, { spec })).rejects.toThrow(/claimed/);
+  await expect(model.destroy(ctx, { spec })).rejects.toThrow(/claimed/);
+  await expect(model.reset(ctx, { spec })).rejects.toThrow(/claimed/);
+  expect(remote).toMatchObject({ id: 1, applies: 1, removes: 0, probes: 1 });
+});
+
+it("refresh only changes observations and cannot claim or reconcile an override", async ({
+  expect,
+}) => {
+  const { ctx, model, spec, request, apply, effects } = managedFixture();
+  await model.refresh(ctx, { spec: { ...spec, target: "server-b" } });
+  expect(await model.ownershipStatus(ctx)).toBeNull();
+  const initial = await apply(null);
+  await expect(
+    model.overrideApply(ctx, {
+      ...request,
+      input: { spec },
+      reason: " ",
+    }),
+  ).rejects.toThrow(/invalid model input/);
+  const overridden = await model.overrideApply(ctx, {
+    ...request,
+    input: { spec },
+    reason: "Repair drift under operator review",
+  });
+  expect(overridden.claim).toMatchObject({
+    owner: request.owner,
+    phase: "overridden",
+    version: 2,
+    lastOverride: { version: 2, reason: "Repair drift under operator review" },
+  });
+  await model.refresh(ctx, { spec: { ...spec, target: "server-b" } });
+  expect(await model.ownershipStatus(ctx)).toEqual(overridden.claim);
+  await expect(model.destroyManaged(ctx, request)).rejects.toThrow(/stale/);
+  await expect(
+    model.destroyManaged(ctx, { ...request, version: 2 }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringMatching(/reconcile/),
+  });
+  const reconciled = await apply(overridden.claim.version);
+  expect(reconciled.claim).toMatchObject({
+    owner: initial.claim.owner,
+    binding: "owned",
+    phase: "reconciled",
+    version: 3,
+  });
+  expect(effects).toEqual([
+    { management: "managed", managedBinding: undefined },
+    { management: "override", managedBinding: { id: 1 } },
+    { management: "managed", managedBinding: { id: 1 } },
+  ]);
+});
+
+it("retains partial effects and redacts claim and snapshot data after a failed or drifted apply", async ({
+  expect,
+}) => {
+  const { ctx, model, spec, remote, request, apply } = managedFixture();
+  remote.failApply = true;
+  await expect(apply(null)).rejects.toThrow(/apply failed/);
+  expect(remote.id).not.toBeNull();
+  await expect(
+    model.applyManaged(ctx, {
+      owner: "WorkflowTwo",
+      expectedVersion: 1,
+      input: { spec },
+    }),
+  ).rejects.toThrow(/claimed by WorkflowOne/);
+  expect(JSON.stringify([...ctx.state])).not.toContain(spec.content);
+  remote.failApply = false;
+  remote.drift = true;
+  const retried = await apply(1);
+  expect(retried).toMatchObject({
+    converged: false,
+    claim: { phase: "provisional", version: 2 },
+  });
+  remote.drift = false;
+  const refreshed = await apply(2);
+  expect(refreshed).toMatchObject({
+    converged: true,
+    claim: { binding: "unknown", phase: "provisional" },
+  });
+  await expect(
+    model.forgetManaged(ctx, { ...request, version: 3 }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+  });
+  await expect(
+    model.destroyManaged(ctx, { ...request, version: 3 }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+  });
+});
+
+it("keeps the current claim and snapshot on identity mismatch, consumers, and remote failure", async ({
+  expect,
+}) => {
+  const { ctx, model, remote, request, apply } = managedFixture();
+  const { claim } = await apply(null);
+  const snapshot = await model.status(ctx);
+  await expect(model.forgetManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringMatching(/external assertion/),
+  });
+  remote.id = 99;
+  await expect(apply(1)).rejects.toThrow(/incarnation changed/);
+  await expect(model.destroyManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: "incarnation changed",
+  });
+  remote.id = 1;
+  remote.inUse = true;
+  await expect(model.destroyManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: "consumer still attached",
+  });
+  remote.inUse = false;
+  remote.failRemove = true;
+  await expect(model.destroyManaged(ctx, request)).rejects.toThrow(
+    /remote removal failed/,
+  );
+  expect(remote).toMatchObject({ id: 1, applies: 1, removes: 0 });
+  expect(await model.status(ctx)).toEqual(snapshot);
+  expect(await model.ownershipStatus(ctx)).toEqual(claim);
+});
+
+it("blocks cleanup when a previously stored binding no longer validates", async ({
+  expect,
+}) => {
+  const { ctx, model, remote, request, apply } = managedFixture();
+  await apply(null);
+  const snapshot = await model.status(ctx);
+  ctx.state.set("resource/ownership", {
+    target: request.target,
+    version: request.version,
+    claim: {
+      owner: request.owner,
+      phase: "reconciled",
+      protected: false,
+      binding: { kind: "owned", destroySpec: { id: "1" } },
+    },
+  });
+  await expect(apply(1)).rejects.toThrow(/binding needs review/);
+  await expect(model.destroyManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringMatching(/binding needs review/),
+  });
+  expect(await model.status(ctx)).toEqual(snapshot);
+  expect(remote).toMatchObject({ id: 1, applies: 1, removes: 0 });
+});
+
+it.for(["removed", "alreadyAbsent"] as const)(
+  "retries the %s receipt without touching the successor",
+  async (outcome, { expect }) => {
+    const { ctx, model, remote, spec, request, apply } = managedFixture();
+    await apply(null);
+    if (outcome === "alreadyAbsent") remote.id = null;
+    const receipt = await model.destroyManaged(ctx, request);
+    expect(receipt).toEqual({ ...request, outcome, action: "destroy" });
+    expect(await model.status(ctx)).toBeNull();
+    expect(await model.ownershipStatus(ctx)).toBeNull();
+    const successor = await model.applyManaged(ctx, {
+      owner: "WorkflowTwo",
+      expectedVersion: null,
+      input: { spec },
+    });
+    const successorSnapshot = await model.status(ctx);
+    await expect(model.destroyManaged(ctx, request)).resolves.toEqual(receipt);
+    await expect(model.forgetManaged(ctx, request)).rejects.toThrow(
+      /receipt does not match/,
+    );
+    expect(await model.ownershipStatus(ctx)).toEqual(successor.claim);
+    expect(await model.status(ctx)).toEqual(successorSnapshot);
+    expect(remote).toMatchObject({
+      id: 2,
+      removes: outcome === "removed" ? 1 : 0,
+    });
+  },
+);
+
+it("preserves effective default protection even if a later apply omits or lowers it", async ({
+  expect,
+}) => {
+  const { ctx, model, spec, remote, request, apply } = managedFixture();
+  const { preventDestroy, ...legacySpec } = spec;
+  await model.applyManaged(ctx, {
+    owner: request.owner,
+    expectedVersion: null,
+    input: { spec: legacySpec },
+  });
+  expect(
+    (await apply(1, { ...legacySpec, preventDestroy })).claim.protected,
+  ).toBe(true);
+  await expect(
+    model.destroyManaged(ctx, { ...request, version: 2 }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringMatching(/protected/),
+  });
+  expect(remote.removes).toBe(0);
+});
