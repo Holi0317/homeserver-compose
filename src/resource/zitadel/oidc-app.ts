@@ -15,6 +15,18 @@ import {
   type Json,
 } from "./api.ts";
 import { ZitadelDestroyArgsSchema } from "./project.ts";
+import {
+  managedProjectId,
+  providerId,
+  requireId,
+  requireIncarnation,
+  requireOrg,
+  resolveZitadelScope,
+  unreviewedZitadelCleanup,
+  verifiedBinding,
+  withZitadelApply,
+  zitadelTarget,
+} from "./managed.ts";
 
 export const ZitadelOidcAppSpecSchema = ZitadelTargetSchema.extend({
   /** Exact project name or numeric project ID. */
@@ -262,9 +274,32 @@ function oidcConfig(app: Json): Json {
     : {};
 }
 
+const oidcAppBinding = z.strictObject({
+  orgId: providerId,
+  projectId: providerId,
+  appId: providerId,
+});
+
+function verifyOidcApp(
+  app: Json,
+  orgId: string,
+  appId: string,
+  name: string,
+): void {
+  requireIncarnation(app.id === appId && app.name === name, "OIDC app");
+  requireOrg(app, orgId, "OIDC app");
+  const clientId = oidcConfig(app).clientId;
+  if (typeof clientId !== "string" || clientId === "") {
+    throw new TerminalError(
+      "Zitadel application is not a verified OIDC client",
+    );
+  }
+}
+
 export const zitadelOidcApp = defineModel({
   name: "ZitadelOidcApp",
   spec: ZitadelOidcAppSpecSchema,
+  resolveSpec: (ctx, spec) => resolveZitadelScope(ctx, spec),
   snapshotSpec: (spec) => ({ ...spec }),
   snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
@@ -306,60 +341,133 @@ export const zitadelOidcApp = defineModel({
   },
 
   apply: {
-    handler: async ({ ctx, spec }): Promise<ZitadelOidcAppApplyResult> =>
-      await withZitadelApi(ctx, spec, async (api) => {
-        const projectId = await resolveProjectId(api, spec.project);
-        const desired = desiredOidcWire(spec);
-        const existing = await findAppByName(api, projectId, spec.name);
-        let changed = false;
-        let appId: string;
-        if (existing === null || typeof existing.id !== "string") {
-          const created = await api.call({
-            method: "POST",
-            path: mgmt(`/projects/${encodeURIComponent(projectId)}/apps/oidc`),
-            body: { name: spec.name, ...desired },
-          });
-          if (
-            typeof created.body.appId !== "string" ||
-            created.body.appId === ""
-          ) {
-            throw new Error("Zitadel OIDC app creation returned no app ID");
+    handler: async ({
+      ctx,
+      spec,
+      management,
+      managedBinding,
+    }): Promise<ZitadelOidcAppApplyResult> =>
+      await withZitadelApply<ZitadelOidcAppApplyResult>(
+        ctx,
+        spec,
+        management !== undefined,
+        async (api) => {
+          const projectId =
+            management === undefined
+              ? await resolveProjectId(api, spec.project)
+              : await managedProjectId(api, spec.project, spec.orgId);
+          const desired = desiredOidcWire(spec);
+          const existing = await findAppByName(
+            api,
+            projectId,
+            spec.name,
+            management !== undefined,
+          );
+          if (managedBinding !== undefined) {
+            const bound = oidcAppBinding.parse(managedBinding);
+            requireIncarnation(
+              bound.projectId === projectId && bound.appId === existing?.id,
+              "OIDC app",
+            );
           }
-          appId = created.body.appId;
-          // created.body.clientSecret is intentionally never read or returned.
-          changed = true;
-        } else {
-          appId = existing.id;
-          if (
-            oidcDrift(desired, observedOidcWire(oidcConfig(existing))).length >
-            0
-          ) {
-            try {
-              await api.call({
-                method: "PUT",
-                path: mgmt(
-                  `/projects/${encodeURIComponent(projectId)}/apps/${encodeURIComponent(appId)}/oidc_config`,
-                ),
-                body: { ...desired },
-              });
-              changed = true;
-            } catch (error) {
-              if (!(error instanceof ZitadelApiError && error.noChanges)) {
-                throw error;
+          if (management !== undefined && existing !== null)
+            requireId(existing.id, "OIDC app");
+          const creating = existing === null;
+          let changed = false;
+          let appId: string;
+          if (existing === null || typeof existing.id !== "string") {
+            const created = await api.call({
+              method: "POST",
+              path: mgmt(
+                `/projects/${encodeURIComponent(projectId)}/apps/oidc`,
+              ),
+              body: { name: spec.name, ...desired },
+            });
+            if (
+              typeof created.body.appId !== "string" ||
+              created.body.appId === ""
+            ) {
+              throw new Error("Zitadel OIDC app creation returned no app ID");
+            }
+            appId = created.body.appId;
+            // created.body.clientSecret is intentionally never read or returned.
+            changed = true;
+          } else {
+            appId = existing.id;
+            const current =
+              management === undefined
+                ? existing
+                : await getApp(api, projectId, appId);
+            if (management !== undefined)
+              verifyOidcApp(current, spec.orgId, appId, spec.name);
+            if (
+              oidcDrift(desired, observedOidcWire(oidcConfig(current))).length >
+              0
+            ) {
+              try {
+                await api.call({
+                  method: "PUT",
+                  path: mgmt(
+                    `/projects/${encodeURIComponent(projectId)}/apps/${encodeURIComponent(appId)}/oidc_config`,
+                  ),
+                  body: { ...desired },
+                });
+                changed = true;
+              } catch (error) {
+                if (!(error instanceof ZitadelApiError && error.noChanges)) {
+                  throw error;
+                }
               }
             }
           }
-        }
 
-        const app = await getApp(api, projectId, appId);
-        const clientId = oidcConfig(app).clientId;
-        if (typeof clientId !== "string" || clientId === "") {
-          throw new Error(
-            `Zitadel OIDC app ${spec.name} has no observable clientId`,
-          );
-        }
-        return { changed, clientId, appId, projectId };
+          const app = await getApp(api, projectId, appId);
+          if (management !== undefined)
+            verifyOidcApp(app, spec.orgId, appId, spec.name);
+          const clientId = oidcConfig(app).clientId;
+          if (typeof clientId !== "string" || clientId === "") {
+            throw new Error(
+              `Zitadel OIDC app ${spec.name} has no observable clientId`,
+            );
+          }
+          return {
+            changed,
+            clientId,
+            appId,
+            projectId,
+            ...(management !== undefined &&
+              creating && {
+                creation: { orgId: spec.orgId, projectId, appId },
+              }),
+          };
+        },
+      ),
+  },
+
+  ownership: {
+    target: (spec) => zitadelTarget(spec, spec.project, spec.name),
+    destroySpec: oidcAppBinding,
+    check: async ({ ctx, spec, destroySpec }) =>
+      await withZitadelApi(ctx, spec, async (api) => {
+        const app = await findAppByName(
+          api,
+          destroySpec.projectId,
+          spec.name,
+          true,
+        );
+        requireIncarnation(app?.id === destroySpec.appId, "OIDC app");
       }),
+    bind: ({ spec, applied, refreshed, previous }) =>
+      verifiedBinding(
+        oidcAppBinding,
+        applied,
+        previous,
+        (proof) =>
+          proof.orgId === spec.orgId &&
+          proof.projectId === refreshed.observed.projectId &&
+          proof.appId === refreshed.observed.appId,
+      ),
+    destroy: async () => unreviewedZitadelCleanup(),
   },
 
   destroy: {

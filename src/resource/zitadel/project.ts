@@ -10,6 +10,17 @@ import {
   withZitadelApi,
   type Json,
 } from "./api.ts";
+import {
+  providerId,
+  requireId,
+  requireIncarnation,
+  requireOrg,
+  resolveZitadelScope,
+  unreviewedZitadelCleanup,
+  verifiedBinding,
+  withZitadelApply,
+  zitadelTarget,
+} from "./managed.ts";
 
 export const ZitadelProjectSpecSchema = ZitadelTargetSchema.extend({
   /** Exact project name; the numeric Zitadel ID is observed, not desired. */
@@ -62,9 +73,15 @@ function observedProject(spec: ZitadelProjectSpec, project: Json | null) {
   };
 }
 
+const projectBinding = z.strictObject({
+  orgId: providerId,
+  projectId: providerId,
+});
+
 export const zitadelProject = defineModel({
   name: "ZitadelProject",
   spec: ZitadelProjectSpecSchema,
+  resolveSpec: (ctx, spec) => resolveZitadelScope(ctx, spec),
   snapshotSpec: (spec) => ({ ...spec }),
   snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
@@ -90,63 +107,122 @@ export const zitadelProject = defineModel({
   },
 
   apply: {
-    handler: async ({ ctx, spec }): Promise<ZitadelProjectApplyResult> =>
-      await withZitadelApi(ctx, spec, async (api) => {
-        let changed = false;
-        const found = await findProjectByName(api, spec.name);
-        let projectId: string;
-        let project: Json;
-        if (found === null || typeof found.id !== "string") {
-          const created = await api.call({
-            method: "POST",
-            path: mgmt("/projects"),
-            body: { name: spec.name },
-          });
-          if (typeof created.body.id !== "string" || created.body.id === "") {
-            throw new Error("Zitadel project creation returned no project ID");
+    handler: async ({
+      ctx,
+      spec,
+      management,
+      managedBinding,
+    }): Promise<ZitadelProjectApplyResult> =>
+      await withZitadelApply<ZitadelProjectApplyResult>(
+        ctx,
+        spec,
+        management !== undefined,
+        async (api) => {
+          let changed = false;
+          const found = await findProjectByName(
+            api,
+            spec.name,
+            management !== undefined,
+          );
+          if (managedBinding !== undefined) {
+            const bound = projectBinding.parse(managedBinding);
+            requireIncarnation(found?.id === bound.projectId, "project");
           }
-          projectId = created.body.id;
-          project = await getProject(api, projectId);
-          changed = true;
-        } else {
-          projectId = found.id;
-          // Search results need not include all fields required by update.
-          project = await getProject(api, projectId);
-        }
+          if (management !== undefined && found !== null)
+            requireId(found.id, "project");
+          const creating = found === null;
+          let projectId: string;
+          let project: Json;
+          if (found === null || typeof found.id !== "string") {
+            const created = await api.call({
+              method: "POST",
+              path: mgmt("/projects"),
+              body: { name: spec.name },
+            });
+            if (typeof created.body.id !== "string" || created.body.id === "") {
+              throw new Error(
+                "Zitadel project creation returned no project ID",
+              );
+            }
+            projectId = created.body.id;
+            project = await getProject(api, projectId);
+            changed = true;
+          } else {
+            projectId = found.id;
+            // Search results need not include all fields required by update.
+            project = await getProject(api, projectId);
+          }
+          if (management !== undefined) {
+            requireIncarnation(
+              project.id === projectId && project.name === spec.name,
+              "project",
+            );
+            requireOrg(project, spec.orgId, "project");
+          }
 
-        const current = {
-          roleAssertion: project.projectRoleAssertion === true,
-          roleCheck: project.projectRoleCheck === true,
-          hasProjectCheck: project.hasProjectCheck === true,
-        };
-        const wanted = {
-          roleAssertion: spec.roleAssertion ?? current.roleAssertion,
-          roleCheck: spec.roleCheck ?? current.roleCheck,
-          hasProjectCheck: spec.hasProjectCheck ?? current.hasProjectCheck,
-        };
-        if (
-          wanted.roleAssertion !== current.roleAssertion ||
-          wanted.roleCheck !== current.roleCheck ||
-          wanted.hasProjectCheck !== current.hasProjectCheck
-        ) {
-          await api.call({
-            method: "PUT",
-            path: mgmt(`/projects/${encodeURIComponent(projectId)}`),
-            body: {
-              name: typeof project.name === "string" ? project.name : spec.name,
-              projectRoleAssertion: wanted.roleAssertion,
-              projectRoleCheck: wanted.roleCheck,
-              hasProjectCheck: wanted.hasProjectCheck,
-              privateLabelingSetting:
-                typeof project.privateLabelingSetting === "string"
-                  ? project.privateLabelingSetting
-                  : "PRIVATE_LABELING_SETTING_UNSPECIFIED",
-            },
-          });
-          changed = true;
-        }
-        return { changed, projectId };
+          const current = {
+            roleAssertion: project.projectRoleAssertion === true,
+            roleCheck: project.projectRoleCheck === true,
+            hasProjectCheck: project.hasProjectCheck === true,
+          };
+          const wanted = {
+            roleAssertion: spec.roleAssertion ?? current.roleAssertion,
+            roleCheck: spec.roleCheck ?? current.roleCheck,
+            hasProjectCheck: spec.hasProjectCheck ?? current.hasProjectCheck,
+          };
+          if (
+            wanted.roleAssertion !== current.roleAssertion ||
+            wanted.roleCheck !== current.roleCheck ||
+            wanted.hasProjectCheck !== current.hasProjectCheck
+          ) {
+            await api.call({
+              method: "PUT",
+              path: mgmt(`/projects/${encodeURIComponent(projectId)}`),
+              body: {
+                name:
+                  typeof project.name === "string" ? project.name : spec.name,
+                projectRoleAssertion: wanted.roleAssertion,
+                projectRoleCheck: wanted.roleCheck,
+                hasProjectCheck: wanted.hasProjectCheck,
+                privateLabelingSetting:
+                  typeof project.privateLabelingSetting === "string"
+                    ? project.privateLabelingSetting
+                    : "PRIVATE_LABELING_SETTING_UNSPECIFIED",
+              },
+            });
+            changed = true;
+          }
+          return {
+            changed,
+            projectId,
+            ...(management !== undefined &&
+              creating && {
+                creation: { orgId: spec.orgId, projectId },
+              }),
+          };
+        },
+      ),
+  },
+
+  ownership: {
+    target: (spec) => zitadelTarget(spec, spec.name),
+    destroySpec: projectBinding,
+    check: async ({ ctx, spec, destroySpec }) =>
+      await withZitadelApi(ctx, spec, async (api) => {
+        const project = await findProjectByName(api, spec.name, true);
+        requireIncarnation(project?.id === destroySpec.projectId, "project");
       }),
+    bind: ({ spec, applied, refreshed, previous }) =>
+      verifiedBinding(
+        projectBinding,
+        applied,
+        previous,
+        (proof) =>
+          proof.orgId === spec.orgId &&
+          proof.projectId === refreshed.observed.id,
+      ),
+    // The direct provider delete removes dependent apps, roles, and grants.
+    destroy: async () => unreviewedZitadelCleanup(),
   },
 
   destroy: {
