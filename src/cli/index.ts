@@ -30,9 +30,9 @@ export async function runLabCli(
     .command("state")
     .description("Manage virtual-object state");
   state.addCommand(stateWipeCommand(dependencies).copyInheritedSettings(state));
+  program.addCommand(modelCommand(dependencies).copyInheritedSettings(program));
+  program.addCommand(workflowCommand(dependencies, program));
   for (const command of [
-    modelCommand(dependencies),
-    workflowCommand(dependencies),
     runsCommand(dependencies),
     statusCommand(dependencies),
     killCommand(dependencies),
