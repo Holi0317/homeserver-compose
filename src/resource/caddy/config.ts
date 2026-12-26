@@ -1,334 +1,580 @@
-import { createHash } from "node:crypto";
-import { TerminalError } from "@restatedev/restate-sdk";
+import * as restate from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel } from "../../runtime/model.ts";
-import { sshTarget } from "../ssh/service.ts";
-import { file } from "../file/service.ts";
+import { removeFile } from "../file/service.ts";
+import type { DestroyResult } from "../../runtime/ownership.ts";
+import {
+  activateConfig,
+  caddyRunning,
+  ingressExec,
+  inspectConfig,
+  paths,
+  renderCandidate,
+  resolveBase,
+  sameMovedFile,
+  withCandidate,
+  type Artifact,
+  type BoundBase,
+} from "./deployment.ts";
 import {
   ConfigGlobalArgumentsSchema,
+  Identifier,
   InventorySchema,
-  type RenderedConfigSchema,
+  SiteSchema,
 } from "./schema.ts";
-import { renderInventory } from "./render.ts";
+import {
+  checkServeTransition,
+  difference,
+  inspectServe,
+  installServeUnit,
+  publishServe,
+  serveMatches,
+  services,
+  withdrawServe,
+} from "./tailscale-serve.ts";
 
-/**
- * Caddy config resource kind: render + the config-write-and-reload apply
- * chain ported from the swamp-era @holi0317/caddy/config extension.
- * Virtual-object KV replaces swamp resources (config/current,
- * config/<digest>, deployment/current); render determinism matches the
- * swamp renderer exactly (sorted sites/routes/headers -> stable digest).
- */
-
-export const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
+export const INGRESS_KEY = "ingress";
+const CURRENT = "ingress/current";
+const PENDING = "ingress/pending";
+const CaddyConfigSpecSchema = ConfigGlobalArgumentsSchema.omit({
+  inventory: true,
   remote: true,
   timeoutSeconds: true,
-}).extend({
-  /** Name of the SSH connection profile. */
-  ssh: z.string().min(1).optional(),
-  preventDestroy: z.boolean().optional(),
-});
-
+}).extend({ ssh: z.string().min(1).optional() });
 export type CaddyConfigSpec = z.input<typeof CaddyConfigSpecSchema>;
 
-export interface CaddyRenderResult {
-  digest: string;
-  siteNames: string[];
+const MigrationArgs = z.strictObject({ migrate: InventorySchema.optional() });
+const BaseInput = MigrationArgs.extend({ spec: CaddyConfigSpecSchema });
+const Incarnation = z.uuid();
+const SiteInput = z.strictObject({
+  site: SiteSchema,
+  incarnation: Incarnation,
+});
+const RemovalInput = z.strictObject({
+  name: Identifier,
+  incarnation: Incarnation,
+});
+type Site = z.output<typeof SiteSchema>;
+interface Entry {
+  site: Site;
+  /** Unclaimed legacy seed; only an exact site apply can take it over. */
+  incarnation: string | null;
 }
-
-export interface CaddyRefreshResult {
-  converged: boolean;
-  observed: {
-    rendered: string | null;
-    remote: string | null;
-    serviceState: string | null;
-  };
+interface Desired {
+  base: BoundBase;
+  entries: Entry[];
+  ready: boolean;
+  incarnation: string;
+}
+interface Committed extends Desired {
+  active: Artifact;
+  backup: Artifact | null;
+  serveUnit: {
+    source: string;
+    identity: string;
+    links: Array<{ path: string; identity: string; target: string | null }>;
+  } | null;
+}
+interface Pending {
+  before: Committed | null;
+  priorActive: Artifact | null;
+  next: Desired;
+  candidate: Artifact | null;
+  restoreSource?: Artifact;
 }
 
 export interface CaddyDeployStatus {
   digest: string;
   remoteDigest: string;
-  candidatePath: string;
-  activePath: string;
-  serviceName: string;
-  backupPath: string | null;
-  rolledBack: boolean;
-  appliedAt: string;
+  changed: boolean;
 }
 
-export interface CaddyConfigResource {
-  key: string;
-  spec: CaddyConfigSpec;
+function terminal(message: string): never {
+  throw new restate.TerminalError(message);
 }
 
-const PREVENT_DESTROY_DEFAULT = true;
+function singleton(ctx: restate.ObjectSharedContext) {
+  if (ctx.key !== INGRESS_KEY)
+    terminal(`Use the ${INGRESS_KEY} key for shared Caddy ingress`);
+}
 
-type RenderedConfig = z.infer<typeof RenderedConfigSchema>;
+function valid<T extends z.ZodType>(schema: T, input: z.input<T>): z.output<T> {
+  const parsed = schema.safeParse(input);
+  if (!parsed.success) terminal(z.prettifyError(parsed.error));
+  return parsed.data;
+}
 
+function inventory(desired: Desired) {
+  return valid(InventorySchema, {
+    sites: desired.entries.map(({ site }) => site),
+  });
+}
+
+function matchesSite(left: Site, right: Site) {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+function sameFile(a: Artifact | null, b: Artifact | null) {
+  return a?.identity === b?.identity && a?.digest === b?.digest;
+}
+
+function checkBaseTarget(prior: BoundBase, next: BoundBase) {
+  if (
+    prior.fingerprint !== next.fingerprint ||
+    prior.configDirectory !== next.configDirectory ||
+    prior.serviceName !== next.serviceName ||
+    prior.ssh !== next.ssh
+  ) {
+    terminal(
+      "The Caddy ingress target or artifact paths changed; review the existing deployment",
+    );
+  }
+}
+
+async function ready(ctx: restate.ObjectSharedContext) {
+  singleton(ctx);
+  const current = await ctx.get<Committed>(CURRENT);
+  if (await ctx.get<Pending>(PENDING))
+    terminal(
+      "Caddy ingress rollback is unresolved; rerun AppCaddy to recover the last good configuration",
+    );
+  if (!current?.ready)
+    terminal("Apply AppCaddy successfully before declaring a Caddy site");
+  return current;
+}
+
+async function restore(ctx: restate.ObjectContext, pending: Pending) {
+  const { priorActive, candidate, before, next } = pending;
+  const base = before?.base ?? next.base;
+  const exec = ingressExec(ctx, base);
+  const priorInventory = before ? inventory(before) : { sites: [] };
+  const priorServices = services(priorInventory);
+  const attemptedServices = services(inventory(next));
+  const added = difference(attemptedServices, priorServices);
+  if (next.ready && added.size)
+    await withdrawServe(exec, await inspectServe(exec), added);
+
+  const { active, backup } = paths(base);
+  let live = await inspectConfig(ctx, base, active);
+  if (
+    !sameFile(live, priorActive) &&
+    !(pending.restoreSource && sameMovedFile(live, pending.restoreSource))
+  ) {
+    if (!live || !candidate || !sameMovedFile(live, candidate))
+      terminal("Cannot identify the active Caddy configuration for rollback");
+    if (priorActive) {
+      const previous = await inspectConfig(ctx, base, backup);
+      if (previous?.digest !== priorActive.digest)
+        terminal("The Caddy rollback file does not match the last good digest");
+      ctx.set(PENDING, { ...pending, restoreSource: previous });
+      await exec({ command: ["mv", "-f", "--", backup, active] });
+      live = await inspectConfig(ctx, base, active);
+      if (!live || !sameMovedFile(live, previous))
+        terminal("Could not verify the restored Caddy configuration");
+    } else {
+      const removed = await removeFile(ctx, active, base.fingerprint, {
+        ssh: base.ssh,
+        identity: live.identity,
+      });
+      if (removed.outcome === "blocked")
+        terminal("Could not remove the failed bootstrap candidate");
+      live = null;
+    }
+  }
+  if (candidate && live && (await caddyRunning(exec, base))) {
+    await exec({ command: ["systemctl", "reload", "--", base.serviceName] });
+  }
+  if (next.ready && before) {
+    await publishServe(exec, await inspectServe(exec), priorServices);
+    if (!serveMatches(await inspectServe(exec), priorServices, added))
+      terminal("Could not verify the restored Tailscale advertisements");
+  }
+  if (before && live) {
+    const unit = next.ready
+      ? await installServeUnit(ctx, base, priorServices)
+      : undefined;
+    const serveUnit = unit?.artifacts && {
+      source: unit.artifacts.source,
+      identity: unit.artifacts.identity,
+      links: before.serveUnit?.links ?? unit.artifacts.links,
+    };
+    ctx.set(CURRENT, {
+      ...before,
+      active: live,
+      backup: await inspectConfig(ctx, base, backup),
+      serveUnit: serveUnit ?? before.serveUnit,
+    });
+  }
+  ctx.clear(PENDING);
+}
+
+async function recover(ctx: restate.ObjectContext) {
+  const pending = await ctx.get<Pending>(PENDING);
+  if (!pending) return;
+  checkBaseTarget(pending.next.base, await resolveBase(ctx, pending.next.base));
+  try {
+    await restore(ctx, pending);
+  } catch {
+    terminal(
+      "Caddy rollback remains unresolved; verify the active/previous config and local Tailscale Serve state, then rerun AppCaddy",
+    );
+  }
+}
+
+async function reconcile(
+  ctx: restate.ObjectContext,
+  before: Committed | null,
+  next: Desired,
+  priorActive: Artifact | null,
+): Promise<CaddyDeployStatus> {
+  const nextInventory = inventory(next); // All duplicate/alias checks precede activation.
+  const candidate = await ctx.run("render-ingress-candidate", () =>
+    renderCandidate(next.base, nextInventory),
+  );
+  const exec = ingressExec(ctx, next.base);
+  const running = await caddyRunning(exec, next.base);
+  if (next.ready && !running)
+    terminal("Caddy must be running before reconciling ingress sites");
+  const priorServices = services(before ? inventory(before) : { sites: [] });
+  const nextServices = services(nextInventory);
+  const removed = difference(priorServices, nextServices);
+  const serve = next.ready ? await inspectServe(exec) : null;
+  if (serve) checkServeTransition(serve, priorServices, nextServices);
+
+  const apply = async (staged: Artifact | null) => {
+    const pending: Pending = { before, priorActive, next, candidate: staged };
+    ctx.set(PENDING, pending);
+    let step = "withdraw removed Tailscale services";
+    try {
+      if (serve) await withdrawServe(exec, serve, removed);
+      step = "activate and verify Caddy candidate";
+      const active = staged
+        ? await activateConfig(ctx, next.base, staged, priorActive, running)
+        : priorActive!;
+      let serveUnit = before?.serveUnit ?? null;
+      if (serve) {
+        step = "publish and verify Tailscale services";
+        await publishServe(exec, serve, nextServices);
+        if (!serveMatches(await inspectServe(exec), nextServices, removed))
+          terminal("Tailscale services did not converge");
+        step = "install the shared Tailscale Serve unit";
+        const unit = await installServeUnit(ctx, next.base, nextServices);
+        if (!unit.artifacts)
+          terminal("The Tailscale Serve unit source was not verified");
+        const { source, identity, links } = unit.artifacts;
+        const allLinks = new Map(
+          serveUnit?.links.map((link) => [link.path, link]),
+        );
+        for (const link of links) allLinks.set(link.path, link);
+        serveUnit = { source, identity, links: [...allLinks.values()] };
+        if (!serveMatches(await inspectServe(exec), nextServices, removed))
+          terminal(
+            "Tailscale services changed while installing the shared unit",
+          );
+      }
+      const backup = await inspectConfig(
+        ctx,
+        next.base,
+        paths(next.base).backup,
+      );
+      const serveChanged =
+        serve !== null && !serveMatches(serve, nextServices, removed);
+      ctx.set(CURRENT, {
+        ...next,
+        active,
+        backup,
+        serveUnit,
+      } satisfies Committed);
+      ctx.clear(PENDING);
+      return {
+        digest: candidate.digest,
+        remoteDigest: active.digest,
+        changed: staged !== null || serveChanged,
+      };
+    } catch {
+      try {
+        await restore(ctx, pending);
+      } catch {
+        terminal(
+          `Caddy ingress could not ${step}; rollback is unresolved, rerun AppCaddy to recover`,
+        );
+      }
+      terminal(
+        `Caddy ingress could not ${step}; restored the last good configuration`,
+      );
+    }
+  };
+  return candidate.digest === priorActive?.digest
+    ? await apply(null)
+    : await withCandidate(ctx, next.base, candidate, apply);
+}
+
+async function inspectActive(ctx: restate.ObjectContext, current: Committed) {
+  checkBaseTarget(current.base, await resolveBase(ctx, current.base));
+  return await inspectConfig(ctx, current.base, paths(current.base).active);
+}
+
+/** Sole writer for Caddy JSON and the shared Serve unit. No aggregate destroy. */
+export const caddyIngress = restate.object({
+  name: "CaddyIngress",
+  options: { ingressPrivate: true },
+  handlers: {
+    apply: async (
+      ctx: restate.ObjectContext,
+      input: z.input<typeof BaseInput>,
+    ) => {
+      singleton(ctx);
+      const { spec, migrate } = valid(BaseInput, input);
+      const base = await resolveBase(ctx, spec);
+      await recover(ctx);
+      const current = await ctx.get<Committed>(CURRENT);
+      if (current) checkBaseTarget(current.base, base);
+      if (current && migrate)
+        terminal(
+          "Caddy ingress is already initialized; apply AppCaddy without migration",
+        );
+      const active = await inspectConfig(ctx, base, paths(base).active);
+      if (current && active?.digest !== current.active.digest)
+        terminal(
+          "Active Caddy configuration differs from the last good digest; review it before applying",
+        );
+      let entries = current?.entries ?? [];
+      if (!current && active) {
+        if (!migrate)
+          terminal(
+            "Existing Caddy configuration found; run the explicit AppCaddy ingress migration first",
+          );
+        const rendered = await ctx.run("render-legacy-ingress", () =>
+          renderCandidate(base, migrate),
+        );
+        if (rendered.digest !== active.digest)
+          terminal(
+            "Existing Caddy configuration does not match the explicit migration inventory",
+          );
+        if (
+          !serveMatches(
+            await inspectServe(ingressExec(ctx, base)),
+            services(migrate),
+          )
+        )
+          terminal(
+            "Existing Tailscale advertisements do not match the explicit migration inventory",
+          );
+        entries = migrate.sites.map((site) => ({ site, incarnation: null }));
+      } else if (migrate) {
+        terminal("No existing Caddy configuration was found to migrate");
+      }
+      const running = await caddyRunning(ingressExec(ctx, base), base);
+      return await reconcile(
+        ctx,
+        current,
+        {
+          base,
+          entries,
+          ready: current?.ready === true && running,
+          incarnation: current?.incarnation ?? ctx.rand.uuidv4(),
+        },
+        active,
+      );
+    },
+    finish: async (ctx: restate.ObjectContext) => {
+      singleton(ctx);
+      await recover(ctx);
+      const current = await ctx.get<Committed>(CURRENT);
+      if (!current)
+        terminal("Apply the Caddy base before enabling ingress sites");
+      const active = await inspectActive(ctx, current);
+      if (!sameFile(active, current.active))
+        terminal("Active Caddy configuration incarnation changed");
+      return await reconcile(ctx, current, { ...current, ready: true }, active);
+    },
+    requireReady: restate.handlers.object.shared(
+      async (ctx: restate.ObjectSharedContext) => {
+        await ready(ctx);
+      },
+    ),
+    inspectBase: restate.handlers.object.shared(
+      async (ctx: restate.ObjectSharedContext) => {
+        singleton(ctx);
+        const current = await ctx.get<Committed>(CURRENT);
+        return current
+          ? {
+              incarnation: current.incarnation,
+              fingerprint: current.base.fingerprint,
+              configDirectory: current.base.configDirectory,
+              serviceName: current.base.serviceName,
+              digest: current.active.digest,
+              stable: !(await ctx.get<Pending>(PENDING)),
+            }
+          : null;
+      },
+    ),
+    observeSite: async (
+      ctx: restate.ObjectContext,
+      input: z.input<typeof SiteInput>,
+    ) => {
+      singleton(ctx);
+      const { site, incarnation } = valid(SiteInput, input);
+      const current = await ctx.get<Committed>(CURRENT);
+      if (!current?.ready || (await ctx.get<Pending>(PENDING))) return false;
+      if (
+        !current.entries.some(
+          (entry) =>
+            entry.incarnation === incarnation && matchesSite(entry.site, site),
+        )
+      )
+        return false;
+      if (!sameFile(await inspectActive(ctx, current), current.active))
+        return false;
+      const exec = ingressExec(ctx, current.base);
+      return (
+        (await caddyRunning(exec, current.base)) &&
+        serveMatches(await inspectServe(exec), services(inventory(current)))
+      );
+    },
+    upsertSite: async (
+      ctx: restate.ObjectContext,
+      input: z.input<typeof SiteInput>,
+    ) => {
+      const { site, incarnation } = valid(SiteInput, input);
+      const current = await ready(ctx);
+      const prior = current.entries.find(
+        (entry) => entry.site.name === site.name,
+      );
+      if (
+        prior &&
+        prior.incarnation !== incarnation &&
+        (prior.incarnation !== null || !matchesSite(prior.site, site))
+      )
+        terminal(
+          `Site ${site.name} belongs to a different declaration or does not match its legacy seed`,
+        );
+      const entries = [
+        ...current.entries.filter((entry) => entry !== prior),
+        { site, incarnation },
+      ];
+      inventory({ ...current, entries });
+      const active = await inspectActive(ctx, current);
+      if (!sameFile(active, current.active))
+        terminal(
+          "Active Caddy configuration incarnation changed; reconcile the base before applying a site",
+        );
+      const deployment = await reconcile(
+        ctx,
+        current,
+        { ...current, entries },
+        active,
+      );
+      return {
+        ...deployment,
+        changed:
+          deployment.changed ||
+          !prior ||
+          prior.incarnation !== incarnation ||
+          !matchesSite(prior.site, site),
+      };
+    },
+    removeSite: async (
+      ctx: restate.ObjectContext,
+      input: z.input<typeof RemovalInput>,
+    ): Promise<DestroyResult> => {
+      const { name, incarnation } = valid(RemovalInput, input);
+      singleton(ctx);
+      const current = await ctx.get<Committed>(CURRENT);
+      if (!current?.ready || (await ctx.get<Pending>(PENDING)))
+        return {
+          outcome: "blocked",
+          reason:
+            "Caddy ingress is not ready; reconcile AppCaddy before retirement",
+        };
+      const prior = current.entries.find((entry) => entry.site.name === name);
+      const receipt = `ingress/retired/${name}/${incarnation}`;
+      if (!prior && (await ctx.get<boolean>(receipt)))
+        return { outcome: "alreadyAbsent" };
+      if (prior?.incarnation !== incarnation)
+        return {
+          outcome: "blocked",
+          reason: "Caddy site incarnation could not be verified",
+        };
+      const active = await inspectActive(ctx, current);
+      if (!sameFile(active, current.active))
+        return {
+          outcome: "blocked",
+          reason:
+            "Active Caddy configuration incarnation changed; reconcile AppCaddy before retirement",
+        };
+      await reconcile(
+        ctx,
+        current,
+        {
+          ...current,
+          entries: current.entries.filter((entry) => entry !== prior),
+        },
+        active,
+      );
+      ctx.set(receipt, true);
+      return { outcome: "removed" };
+    },
+  },
+});
+
+/** The base claim is protected; site retirement never retires shared artifacts. */
 export const caddyConfig = defineModel({
   name: "CaddyConfig",
   spec: CaddyConfigSpecSchema,
-  // Rendered configuration is already durable under config/* in this object.
-  snapshotSpec: (spec) => ({ ...spec }),
-
-  refresh: {
-    handler: async ({ ctx, spec }): Promise<CaddyRefreshResult> => {
-      const current = await ctx.get<RenderedConfig>("config/current");
-      const svc = spec.serviceName;
-      const activePath = `${spec.configDirectory}/caddy.json`;
-      const target = sshTarget(ctx, spec.ssh);
-      const remote = await target.exec({
-        command: ["sha256sum", activePath],
-        okExitCodes: "any",
-      });
-      const state = await target.exec({
-        command: ["systemctl", "show", svc, "--property=LoadState", "--value"],
-        okExitCodes: "any",
-      });
-      const remoteDigest =
-        remote.exitCode === 0
-          ? (remote.stdout.trim().split(/\s+/)[0] ?? null)
-          : null;
-      const serviceState = state.stdout.trim() || null;
-      const converged =
-        current !== null &&
-        remoteDigest !== null &&
-        remoteDigest === current.digest &&
-        serviceState !== "not-found";
-      return {
-        converged,
-        observed: {
-          rendered: current?.digest ?? null,
-          remote: remoteDigest,
-          serviceState,
-        },
-      };
-    },
-  },
-
+  resolveSpec: resolveBase,
+  snapshotSpec: ({ fingerprint: _fingerprint, ...spec }) => spec,
+  snapshotError: () =>
+    "Caddy base reconciliation failed; inspect the aggregate invocation",
   apply: {
-    handler: async ({ ctx, spec }): Promise<CaddyDeployStatus> => {
-      const current = await ctx.get<RenderedConfig>("config/current");
-      if (
-        current === null ||
-        typeof current.json !== "string" ||
-        typeof current.digest !== "string"
-      ) {
-        throw new TerminalError(
-          "No rendered Caddy configuration; call render first",
-        );
-      }
-      const { digest, json } = current;
-
-      const configDir = spec.configDirectory;
-      const candidatePath = `${configDir}/caddy.json.next`;
-      const activePath = `${configDir}/caddy.json`;
-      const previousPath = `${configDir}/caddy.json.previous`;
-      const svc = spec.serviceName;
-      const target = sshTarget(ctx, spec.ssh);
-
-      const loadState = await target.exec({
-        command: ["systemctl", "show", svc, "--property=LoadState", "--value"],
-        okExitCodes: "any",
-      });
-      const serviceLoadState = loadState.stdout.trim();
-      if (loadState.exitCode !== 0 || serviceLoadState.length === 0) {
-        throw new TerminalError(
-          `Failed to inspect Caddy service ${spec.serviceName}: ${loadState.stderr}`,
-        );
-      }
-      const serviceAvailable = serviceLoadState !== "not-found";
-
-      let activated = false;
-      let hadPrevious = false;
-
-      try {
-        await target.exec({
-          command: [
-            "install",
-            "-d",
-            "-o",
-            "0",
-            "-g",
-            "1000",
-            "-m",
-            "0750",
-            configDir,
-          ],
-        });
-        await ctx.objectClient(file, candidatePath).apply({
-          spec: {
-            ssh: spec.ssh,
-            content: json,
-            mode: "0644",
-            owner: "0",
-            group: "0",
-          },
-        });
-
-        const validate = await target.exec({
-          command: [
-            "podman",
-            "run",
-            "--rm",
-            "--volume",
-            `${candidatePath}:/etc/caddy/caddy.json:ro,Z`,
-            "--secret",
-            "cloudflare-api-token,type=env,target=CLOUDFLARE_API_TOKEN",
-            spec.caddyImage,
-            "caddy",
-            "validate",
-            "--config",
-            "/etc/caddy/caddy.json",
-          ],
-          timeoutSec: 300,
-          okExitCodes: "any",
-        });
-        if (validate.exitCode !== 0) {
-          throw new TerminalError(
-            `Remote host rejected the Caddy candidate:\n${validate.stderr}`,
-          );
-        }
-
-        const previousState = await target.exec({
-          command: ["test", "-f", activePath],
-          okExitCodes: [0, 1],
-        });
-        hadPrevious = previousState.exitCode === 0;
-        await target.exec({
-          command: hadPrevious
-            ? ["cp", "-f", activePath, previousPath]
-            : ["rm", "-f", previousPath],
-        });
-
-        await target.exec({
-          command: ["mv", "-f", candidatePath, activePath],
-        });
-        activated = true;
-
-        if (serviceAvailable) {
-          await target.exec({
-            command: ["systemctl", "reload", svc],
-          });
-        }
-
-        const digestResult = await target.exec({
-          command: ["sha256sum", activePath],
-        });
-        const remoteDigest = digestResult.stdout.trim().split(/\s+/)[0];
-        if (remoteDigest !== digest) {
-          throw new TerminalError(
-            `Active Caddy digest ${remoteDigest} != rendered digest ${digest}`,
-          );
-        }
-
-        const status: CaddyDeployStatus = {
-          digest,
-          remoteDigest,
-          candidatePath,
-          activePath,
-          serviceName: spec.serviceName,
-          backupPath: hadPrevious ? previousPath : null,
-          rolledBack: false,
-          appliedAt: new Date(await ctx.date.now()).toISOString(),
-        };
-        ctx.set("deployment/current", status);
-        return status;
-      } catch (error) {
-        if (activated) {
-          const rollbackCommand = hadPrevious
-            ? ["mv", "-f", previousPath, activePath]
-            : ["rm", "-f", activePath];
-          try {
-            await target.exec({
-              command: rollbackCommand,
-            });
-            if (serviceAvailable) {
-              const rollbackReload = await target.exec({
-                command: ["systemctl", "reload", svc],
-                okExitCodes: "any",
-              });
-              if (rollbackReload.exitCode !== 0) {
-                throw new TerminalError(
-                  `Rollback reload failed: ${rollbackReload.stderr}`,
-                );
-              }
-            }
-          } catch (rollbackError) {
-            throw new TerminalError(
-              `apply failed and rollback failed: ${String(error)}; rollback: ${String(rollbackError)}`,
-            );
-          }
-        }
-        throw error;
-      } finally {
-        try {
-          await target.exec({
-            command: ["rm", "-f", candidatePath],
-            okExitCodes: "any",
-          });
-        } catch {
-          // Leaving a stale caddy.json.next on a host outage is harmless and
-          // the next apply removes it before staging a new candidate.
-        }
-      }
-    },
-  },
-
-  destroy: {
+    args: MigrationArgs,
     handler: async ({
       ctx,
       key,
-      spec,
-    }): Promise<{ destroyed: boolean; restoredPrevious: boolean }> => {
-      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
-      if (prevent) {
-        throw new TerminalError(
-          `destroy prevented for ${key} (public ingress config)`,
-        );
-      }
-      const activePath = `${spec.configDirectory}/caddy.json`;
-      const previousPath = `${spec.configDirectory}/caddy.json.previous`;
-      const target = sshTarget(ctx, spec.ssh);
-      const hadPrevious = await target.exec({
-        command: ["test", "-f", previousPath],
-        okExitCodes: [0, 1],
-      });
-      await target.exec({
-        command:
-          hadPrevious.exitCode === 0
-            ? ["mv", "-f", previousPath, activePath]
-            : ["rm", "-f", activePath],
-      });
-      return { destroyed: true, restoredPrevious: hadPrevious.exitCode === 0 };
+      spec: { fingerprint: _fingerprint, ...spec },
+      args,
+    }): Promise<CaddyDeployStatus> => {
+      if (key !== INGRESS_KEY)
+        terminal(`Use CaddyConfig/${INGRESS_KEY} for shared ingress`);
+      return await ctx
+        .objectClient(caddyIngress, INGRESS_KEY)
+        .apply({ spec, migrate: args.migrate });
     },
   },
-
-  methods: {
-    render: {
-      handler: async ({ ctx, spec }): Promise<CaddyRenderResult> => {
-        // Journal-safety: the render/digest pipeline is pure code, but it must
-        // run inside ctx.run so replays reuse journaled outputs. Without this,
-        // editing the renderer (or zod types) mid-flight diverges every replay.
-        return await ctx
-          .run(() => {
-            InventorySchema.parse(spec.inventory);
-            const json = renderInventory(spec.inventory, spec.dynamicDns);
-            const digest = createHash("sha256").update(json).digest("hex");
-            const siteNames = (spec.inventory.sites ?? [])
-              .filter(
-                (site) =>
-                  site.enabled &&
-                  (site.public !== undefined || site.tailnet !== undefined),
-              )
-              .map((site) => site.name);
-            return { digest, siteNames, json };
-          })
-          .then((result) => {
-            ctx.set("config/current", result);
-            ctx.set(`config/${result.digest}`, result);
-            return { digest: result.digest, siteNames: result.siteNames };
-          });
-      },
+  refresh: {
+    handler: async ({ ctx, key, spec }) => {
+      if (key !== INGRESS_KEY)
+        terminal(`Use CaddyConfig/${INGRESS_KEY} for shared ingress`);
+      const observed = await ctx
+        .objectClient(caddyIngress, INGRESS_KEY)
+        .inspectBase();
+      return {
+        converged:
+          observed?.stable === true &&
+          observed.fingerprint === spec.fingerprint &&
+          observed.configDirectory === spec.configDirectory &&
+          observed.serviceName === spec.serviceName,
+        observed,
+      };
     },
+  },
+  ownership: {
+    target: ({ fingerprint }) => fingerprint,
+    protect: () => true,
+    destroySpec: z.strictObject({ incarnation: Incarnation }),
+    check: async ({ ctx, destroySpec }) => {
+      const current = await ctx
+        .objectClient(caddyIngress, INGRESS_KEY)
+        .inspectBase();
+      if (current?.incarnation !== destroySpec.incarnation)
+        terminal("Caddy base incarnation changed");
+    },
+    bind: ({ refreshed }) =>
+      refreshed.observed
+        ? {
+            kind: "owned",
+            destroySpec: { incarnation: refreshed.observed.incarnation },
+          }
+        : { kind: "unknown" },
   },
 });

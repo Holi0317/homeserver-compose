@@ -12,7 +12,8 @@ import { machine } from "./app/machine/workflow.ts";
 import { machineBootstrap } from "./app/machine/bootstrap.ts";
 import { machineStorage } from "./app/machine/storage.ts";
 import { appZitadel } from "./app/zitadel/workflow.ts";
-import { caddyConfig } from "./resource/caddy/config.ts";
+import { caddyConfig, caddyIngress } from "./resource/caddy/config.ts";
+import { caddySite } from "./resource/caddy/site.ts";
 import { file } from "./resource/file/service.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
 import { postgresDatabase } from "./resource/postgres/database.ts";
@@ -38,6 +39,8 @@ void restate.serve({
     workflowOwner,
     workflowDispatch,
     caddyConfig,
+    caddyIngress,
+    caddySite,
     systemdUnit,
     podmanSecret,
     file,
