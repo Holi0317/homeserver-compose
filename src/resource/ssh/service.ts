@@ -10,6 +10,7 @@ import { resolveSecretTemplate } from "../../template/render.ts";
 import {
   assertOk,
   nodeSshTransport,
+  SshProfileSchema,
   type LocalProducer,
   type ShellSpec,
   type SshProfile,
@@ -65,7 +66,7 @@ export const SshExitCodesSchema = z.union([
 ]);
 
 /** Arguments of `exec`. */
-export const SshExecArgsSchema = z.strictObject({
+const SshCommandArgsSchema = z.strictObject({
   /** Command argv, or an explicit trusted shell script. */
   command: z.union([
     z
@@ -80,12 +81,17 @@ export const SshExecArgsSchema = z.strictObject({
   shell: SshShellSpecSchema.optional(),
   /** Exit codes that are a valid answer; defaults to `[0]`. */
   okExitCodes: SshExitCodesSchema.optional(),
+  /** Refuse a profile remap after the caller resolved its target. */
+  expectedHostKeyFingerprint:
+    SshProfileSchema.shape.hostKeyFingerprint.optional(),
 });
+
+export const SshExecArgsSchema = SshCommandArgsSchema;
 
 export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
-export const SshPipeArgsSchema = SshExecArgsSchema.extend({
+export const SshPipeArgsSchema = SshCommandArgsSchema.extend({
   /** Local producer, logical secret reference, or optionally templated text. */
   localPrefix: z.union([
     z.strictObject({
@@ -185,8 +191,9 @@ export function createSshModel(
   const resolveProfile = async (
     ctx: restate.ObjectContext | restate.ObjectSharedContext,
     name: string,
+    expectedHostKeyFingerprint?: string,
   ): Promise<SshProfile> => {
-    return await ctx.run("resolve-profile", () => {
+    const profile = await ctx.run("resolve-profile", () => {
       try {
         return registry.resolve(name);
       } catch (error) {
@@ -195,6 +202,15 @@ export function createSshModel(
         );
       }
     });
+    if (
+      expectedHostKeyFingerprint !== undefined &&
+      profile.hostKeyFingerprint !== expectedHostKeyFingerprint
+    ) {
+      throw new restate.TerminalError(
+        "SSH profile no longer resolves to the expected host",
+      );
+    }
+    return profile;
   };
 
   const runOptions = (args: {
@@ -246,7 +262,11 @@ export function createSshModel(
         kind: "shared",
         args: SshExecArgsSchema,
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
-          const profile = await resolveProfile(ctx, spec.profile);
+          const profile = await resolveProfile(
+            ctx,
+            spec.profile,
+            args.expectedHostKeyFingerprint,
+          );
           const result = await ctx.run("exec", () =>
             transport.exec(profile, args.command, runOptions(args)),
           );
@@ -263,7 +283,11 @@ export function createSshModel(
         kind: "shared",
         args: SshPipeArgsSchema,
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
-          const profile = await resolveProfile(ctx, spec.profile);
+          const profile = await resolveProfile(
+            ctx,
+            spec.profile,
+            args.expectedHostKeyFingerprint,
+          );
           const result = await ctx.run("pipe-exec", async () => {
             const input = args.localPrefix;
             const pipe = (prefix: LocalProducer) =>

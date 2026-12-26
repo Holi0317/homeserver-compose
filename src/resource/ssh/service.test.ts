@@ -138,6 +138,27 @@ it("exec runs the command against the resolved profile", async ({ expect }) => {
   expect(calls[0].profile).toEqual(PROFILE);
 });
 
+it("exec does not run on a remapped SSH profile", async ({ expect }) => {
+  const { transport, calls } = fakeTransport({ stdout: "sg-athena\n" });
+  const { ssh } = createSshModel(transport, testRegistry());
+  const routes = modelRoutes(ssh);
+  await expect(
+    routes.object.exec(fakeContext("athena"), {
+      spec: { profile: "athena" },
+      command: ["hostname"],
+      expectedHostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
+    }),
+  ).rejects.toThrow(/no longer resolves to the expected host/);
+  expect(calls).toHaveLength(0);
+  await expect(
+    routes.object.exec(fakeContext("athena"), {
+      spec: { profile: "athena" },
+      command: ["hostname"],
+      expectedHostKeyFingerprint: FINGERPRINT,
+    }),
+  ).resolves.toMatchObject({ stdout: "sg-athena\n" });
+});
+
 it("exec passes the timeout option through", async ({ expect }) => {
   const { transport, calls } = fakeTransport();
   const { ssh } = createSshModel(transport, testRegistry());
@@ -234,6 +255,22 @@ it("pipeExec pipes a local command into the remote one", async ({ expect }) => {
     argv: ["op", "read", "--", "reference"],
   });
   expect(calls[0].command).toEqual(["podman", "secret", "create", "-"]);
+});
+
+it("pipeExec does not open a producer on a remapped SSH profile", async ({
+  expect,
+}) => {
+  const { transport, calls } = fakeTransport();
+  const { ssh } = createSshModel(transport, testRegistry());
+  await expect(
+    modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
+      spec: { profile: "athena" },
+      localPrefix: { text: "contents" },
+      command: ["cat"],
+      expectedHostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
+    }),
+  ).rejects.toThrow(/no longer resolves to the expected host/);
+  expect(calls).toHaveLength(0);
 });
 
 it("pipes a logical secret without journaling echoed bytes", async ({
