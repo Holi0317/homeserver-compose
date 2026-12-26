@@ -1,5 +1,7 @@
+import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { sshTarget, type SshTarget } from "../ssh/service.ts";
 
 /**
@@ -79,10 +81,12 @@ function packageNames(stdout: string): string[] {
 async function missingPackages(
   target: SshTarget,
   packages: string[],
+  expectedHostKeyFingerprint: string,
 ): Promise<string[]> {
   const result = await target.exec({
     command: { script: probeMissing },
     shell: { env: { PACKAGES: packages.join(" ") } },
+    expectedHostKeyFingerprint,
     timeoutSec: 60,
   });
   return packageNames(result.stdout);
@@ -91,13 +95,40 @@ async function missingPackages(
 export const aptPackages = defineModel({
   name: "AptPackages",
   spec: AptPackagesSpecSchema,
-  snapshotSpec: (spec) => ({ ...spec }),
+  resolveSpec: async (ctx, spec) => {
+    const { ssh, hostKeyFingerprint } = await ctx.run(
+      "resolve-apt-target",
+      () => {
+        try {
+          const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
+          return {
+            ssh,
+            hostKeyFingerprint:
+              sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
+          };
+        } catch (error) {
+          throw new TerminalError(modelErrorMessage(error));
+        }
+      },
+    );
+    return { ...spec, ssh, hostKeyFingerprint };
+  },
+  ownership: {
+    target: (spec) => `ssh:${spec.hostKeyFingerprint}`,
+    destroySpec: z.never(),
+    bind: () => ({ kind: "external" }),
+  },
+  snapshotSpec: ({ ssh, packages }) => ({ ssh, packages }),
   snapshotError: (error) => modelErrorMessage(error),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<AptPackagesRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const missing = await missingPackages(target, spec.packages);
+      const missing = await missingPackages(
+        target,
+        spec.packages,
+        spec.hostKeyFingerprint,
+      );
       return { converged: missing.length === 0, observed: { missing } };
     },
   },
@@ -105,7 +136,11 @@ export const aptPackages = defineModel({
   apply: {
     handler: async ({ ctx, spec }): Promise<AptPackagesApplyResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const missing = await missingPackages(target, spec.packages);
+      const missing = await missingPackages(
+        target,
+        spec.packages,
+        spec.hostKeyFingerprint,
+      );
       if (missing.length === 0) return { changed: false, installed: [] };
       const result = await target.exec({
         command: { script: installMissing },
@@ -115,6 +150,7 @@ export const aptPackages = defineModel({
             DEBIAN_FRONTEND: "noninteractive",
           },
         },
+        expectedHostKeyFingerprint: spec.hostKeyFingerprint,
         timeoutSec: 600,
       });
       const installed = packageNames(result.stdout);
