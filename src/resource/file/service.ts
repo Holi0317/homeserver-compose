@@ -1,4 +1,6 @@
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import {
@@ -6,9 +8,11 @@ import {
   modelErrorMessage,
   type ModelContext,
 } from "../../runtime/model.ts";
+import type { DestroyResult } from "../../runtime/ownership.ts";
 import { SecretRefSchema, secretStore } from "../../secrets/store.ts";
 import { resolveSecretTemplate } from "../../template/render.ts";
-import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
+import { sshTarget, type SshExecArgs } from "../ssh/service.ts";
 import { readRepoFile, RepoFilePathSchema } from "./repo-file.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
@@ -19,11 +23,89 @@ import { readRepoFile, RepoFilePathSchema } from "./repo-file.ts";
 
 const PREVENT_DESTROY_DEFAULT = false;
 
+const operation = readFileSync(
+  new URL("./file-operation.py", import.meta.url),
+  "utf8",
+);
+export const FileIdentitySchema = z.string().regex(/^\d+:\d+:\d+$/);
+const metadata = z.strictObject({
+  mode: z.string(),
+  owner: z.string(),
+  group: z.string(),
+});
+const probeResult = z.strictObject({
+  file: z
+    .strictObject({
+      identity: FileIdentitySchema,
+      digest: z.string().regex(/^[a-f0-9]{64}$/),
+      metadata,
+    })
+    .nullable(),
+});
+const writeResult = z.strictObject({
+  file: z.strictObject({ identity: FileIdentitySchema }),
+});
+const identityResult = writeResult.extend({
+  file: writeResult.shape.file.nullable(),
+});
+const blockedResult = z.strictObject({
+  outcome: z.literal("blocked"),
+  reason: z.string(),
+});
+const removeResult = z.union([
+  blockedResult,
+  z.strictObject({ outcome: z.enum(["removed", "alreadyAbsent"]) }),
+]);
+const cleanupSpec = z.strictObject({
+  ssh: z.string().min(1),
+  identity: FileIdentitySchema,
+});
+
+function command(
+  key: string,
+  fingerprint: string,
+  action: string,
+  env?: Record<string, string>,
+): SshExecArgs {
+  return {
+    command: ["python3", "-c", operation],
+    shell: { env: { FILE_PATH: key, ACTION: action, ...env } },
+    expectedHostKeyFingerprint: fingerprint,
+    timeoutSec: 60,
+  };
+}
+
+function readResult<T extends z.ZodType>(
+  schema: T,
+  stdout: string,
+): z.output<T> {
+  const result: unknown = JSON.parse(stdout);
+  const blocked = blockedResult.safeParse(result);
+  if (blocked.success) throw new TerminalError(blocked.data.reason);
+  return schema.parse(result);
+}
+
+async function resolveTarget(ctx: ModelContext, profile?: string) {
+  return await ctx.run("resolve-file-target", () => {
+    try {
+      const ssh = profile ?? sshProfileRegistry.defaultName();
+      return {
+        ssh,
+        fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
+      };
+    } catch (error) {
+      throw new TerminalError(modelErrorMessage(error));
+    }
+  });
+}
+
 const fileMetadataSchema = z.strictObject({
   /** Logical references keyed by secret placeholder name. */
   secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
+  /** Guard internal writes against a profile remap after resolving the parent target. */
+  expectedHostKeyFingerprint: z.string().min(1).optional(),
   mode: z
     .string()
     .regex(/^[0-7]{3,4}$/)
@@ -61,6 +143,7 @@ export interface FileRefreshResult {
   converged: boolean;
   observed: {
     digest: string | null;
+    identity: string | null;
     metadata: {
       mode: string;
       owner: string;
@@ -72,6 +155,8 @@ export interface FileRefreshResult {
 export interface FileApplyResult {
   changed: boolean;
   digest: string;
+  identity: string;
+  created: boolean;
 }
 
 export interface FileResource {
@@ -98,50 +183,78 @@ async function desiredDigest(
   );
 }
 
-async function remoteDigest(
-  target: SshTarget,
-  path: string,
-): Promise<string | null> {
-  const result = await target.exec({
-    command: ["sha256sum", "--", path],
-    okExitCodes: "any",
-    timeoutSec: 60,
-  });
-  if (result.exitCode !== 0) return null;
-  return result.stdout.trim().split(/\s+/)[0] ?? null;
+async function probe(
+  ctx: restate.ObjectContext,
+  key: string,
+  spec: { ssh: string; fingerprint: string },
+) {
+  const result = await sshTarget(ctx, spec.ssh).exec(
+    command(key, spec.fingerprint, "probe"),
+  );
+  return readResult(probeResult, result.stdout).file;
 }
 
-async function remoteMetadata(
-  target: SshTarget,
-  path: string,
+function matches(
+  actual: z.output<typeof metadata>,
   spec: FileMetadata,
-): Promise<{
-  matches: boolean;
-  observed: FileRefreshResult["observed"]["metadata"];
-}> {
-  const result = await target.exec({
-    command: ["stat", "-c", "%a %u %g", "--", path],
-    okExitCodes: "any",
-    timeoutSec: 60,
-  });
-  if (result.exitCode !== 0) return { matches: false, observed: null };
-  const [mode = "", owner = "", group = ""] = result.stdout.trim().split(/\s+/);
-  const matches =
+): boolean {
+  return (
     (spec.mode === undefined ||
-      Number.parseInt(mode, 8) === Number.parseInt(spec.mode, 8)) &&
-    owner === spec.owner &&
-    group === spec.group;
-  return { matches, observed: { mode, owner, group } };
+      Number.parseInt(actual.mode, 8) === Number.parseInt(spec.mode, 8)) &&
+    actual.owner === spec.owner &&
+    actual.group === spec.group
+  );
+}
+
+export async function identifyFile(
+  ctx: restate.ObjectContext,
+  key: string,
+  spec: { ssh: string; fingerprint: string },
+): Promise<string | null> {
+  const result = await sshTarget(ctx, spec.ssh).exec(
+    command(key, spec.fingerprint, "identify"),
+  );
+  return readResult(identityResult, result.stdout).file?.identity ?? null;
+}
+
+export async function removeFile(
+  ctx: restate.ObjectContext,
+  key: string,
+  fingerprint: string,
+  spec: z.output<typeof cleanupSpec>,
+): Promise<DestroyResult> {
+  const result = await sshTarget(ctx, spec.ssh).exec(
+    command(key, fingerprint, "remove", { IDENTITY: spec.identity }),
+  );
+  const parsed = removeResult.parse(JSON.parse(result.stdout));
+  return parsed.outcome === "blocked" ? parsed : { outcome: parsed.outcome };
 }
 
 export const file = defineModel({
   name: "File",
   spec: FileSpecSchema,
-  resolveSpec: async (ctx, spec) =>
-    "sourcePath" in spec
-      ? { ...spec, content: await readRepoFile(ctx, spec.sourcePath) }
-      : spec,
-  snapshotSpec: ({ content, ...spec }) => ({
+  resolveSpec: async (ctx, spec) => {
+    const target = await resolveTarget(ctx, spec.ssh);
+    if (
+      spec.expectedHostKeyFingerprint !== undefined &&
+      spec.expectedHostKeyFingerprint !== target.fingerprint
+    ) {
+      throw new TerminalError(
+        "File profile no longer resolves to the expected host",
+      );
+    }
+    const content =
+      "sourcePath" in spec
+        ? await readRepoFile(ctx, spec.sourcePath)
+        : spec.content;
+    return { ...spec, ...target, content };
+  },
+  snapshotSpec: ({
+    content,
+    fingerprint: _fingerprint,
+    expectedHostKeyFingerprint: _expected,
+    ...spec
+  }) => ({
     ...spec,
     contentDigest: sha256(content),
   }),
@@ -149,67 +262,131 @@ export const file = defineModel({
 
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<FileRefreshResult> => {
-      const target = sshTarget(ctx, spec.ssh);
       const wanted = await desiredDigest(
         ctx,
         spec.content,
         spec.secretReferences,
       );
-      const digest = await remoteDigest(target, key);
-      const metadata = await remoteMetadata(target, key, spec);
+      const observed = await probe(ctx, key, spec);
       return {
-        converged: digest === wanted && metadata.matches,
-        observed: { digest, metadata: metadata.observed },
+        converged:
+          observed !== null &&
+          observed.digest === wanted &&
+          matches(observed.metadata, spec),
+        observed: observed ?? { digest: null, identity: null, metadata: null },
       };
     },
   },
 
   apply: {
-    handler: async ({ ctx, key, spec }): Promise<FileApplyResult> => {
-      const path = key;
+    args: z.strictObject({
+      expectedIdentity: FileIdentitySchema.nullable().optional(),
+    }),
+    handler: async ({
+      ctx,
+      key,
+      spec,
+      args,
+      managedBinding,
+      createOnly,
+    }): Promise<FileApplyResult> => {
+      const before = await probe(ctx, key, spec);
+      const identity = before?.identity ?? null;
+      if (createOnly && before)
+        throw new TerminalError(
+          "file appeared after verifying handoff absence",
+        );
+      if (
+        args.expectedIdentity !== undefined &&
+        args.expectedIdentity !== identity
+      ) {
+        throw new TerminalError("file incarnation changed");
+      }
+      if (
+        managedBinding !== undefined &&
+        before &&
+        cleanupSpec.parse(managedBinding).identity !== before.identity
+      ) {
+        throw new TerminalError("file incarnation changed");
+      }
       const wanted = await desiredDigest(
         ctx,
         spec.content,
         spec.secretReferences,
       );
-      const target = sshTarget(ctx, spec.ssh);
-      const observed = await remoteDigest(target, path);
-      const metadata = await remoteMetadata(target, path, spec);
-      if (observed === wanted && metadata.matches) {
-        return { changed: false, digest: wanted };
+      if (before?.digest === wanted && matches(before.metadata, spec)) {
+        return {
+          changed: false,
+          digest: wanted,
+          identity: before.identity,
+          created: false,
+        };
       }
-
-      // The SSH model resolves any secret placeholders inside its run step,
-      // stages the content, and installs it into place with its metadata.
-      await target.writeFile({
-        path,
-        content: spec.content,
-        secretReferences: spec.secretReferences,
-        mode: spec.mode ?? "0644",
-        owner: spec.owner,
-        group: spec.group,
+      const result = await sshTarget(ctx, spec.ssh).pipeExec({
+        ...command(key, spec.fingerprint, "write", {
+          IDENTITY: before?.identity ?? "",
+          MODE: spec.mode ?? "0644",
+          OWNER: spec.owner,
+          GROUP: spec.group,
+        }),
+        localPrefix: {
+          text: spec.content,
+          secretReferences: spec.secretReferences,
+        },
       });
-      const digest = await remoteDigest(target, path);
-      if (digest !== wanted) {
-        throw new Error(
-          `File ${path} digest after upload ${digest} does not match ${wanted}`,
-        );
+      const { file } = readResult(writeResult, result.stdout);
+      const observed = await probe(ctx, key, spec);
+      if (observed?.digest !== wanted || observed.identity !== file.identity) {
+        throw new Error(`File ${key} did not match the uploaded file`);
       }
-      return { changed: true, digest: wanted };
+      return {
+        changed: true,
+        digest: wanted,
+        identity: file.identity,
+        created: before === null,
+      };
     },
+  },
+  ownership: {
+    target: ({ fingerprint }) => fingerprint,
+    destroySpec: cleanupSpec,
+    protect: ({ preventDestroy }) => preventDestroy ?? PREVENT_DESTROY_DEFAULT,
+    checkHandoffAbsent: async (ctx, spec) =>
+      (await identifyFile(ctx, ctx.key, spec)) === null,
+    check: async ({ ctx, key, spec, destroySpec }) => {
+      const observed = await probe(ctx, key, spec);
+      if (observed && observed.identity !== destroySpec.identity) {
+        throw new TerminalError("file incarnation changed");
+      }
+    },
+    bind: ({ spec, applied, refreshed, previous }) =>
+      applied.identity === refreshed.observed.identity &&
+      (applied.created || previous.kind === "owned")
+        ? {
+            kind: "owned",
+            destroySpec: { ssh: spec.ssh, identity: applied.identity },
+          }
+        : { kind: "unknown" },
+    destroy: ({ ctx, key, target, spec }) => removeFile(ctx, key, target, spec),
   },
 
   destroy: {
     handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
-      const prevent = spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT;
-      if (prevent) {
-        throw new TerminalError(`destroy prevented for ${key}`);
+      const observed = await probe(ctx, key, spec);
+      if (observed) {
+        const result = await removeFile(ctx, key, spec.fingerprint, {
+          ssh: spec.ssh,
+          identity: observed.identity,
+        });
+        if (result.outcome === "blocked")
+          throw new TerminalError(result.reason);
       }
-      const target = sshTarget(ctx, spec.ssh);
-      await target.exec({
-        command: ["rm", "-f", "--", key],
-      });
       return { destroyed: true };
     },
+  },
+  validateDestroy: ({ key, spec }) => {
+    if (spec.preventDestroy ?? PREVENT_DESTROY_DEFAULT) {
+      throw new TerminalError(`destroy prevented for ${key}`);
+    }
   },
 });
