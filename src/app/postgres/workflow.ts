@@ -1,8 +1,8 @@
-import * as restate from "@restatedev/restate-sdk";
 import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
-import { unit } from "../unit.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
+import { applyUnit as unit } from "../unit.ts";
 import { container } from "./container.ts";
 import { database } from "./database.ts";
 import { dataDir } from "./data-dir.ts";
@@ -27,32 +27,27 @@ export interface RunSummary {
  * allowRecreate: false parity) — this database is shared with live clients,
  * so container convergence is left to systemd.
  */
-export const appPostgres = restate.workflow({
+export const appPostgres = defineWorkflow({
   name: "AppPostgres",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      await unit(ctx, dataDir).apply({});
-      await unit(ctx, network).apply({});
-      await ctx.objectClient(podmanSecret, superuserSecret.key).apply({
-        spec: superuserSecret.spec,
-      });
-      const appliedContainer = await unit(ctx, container).apply({});
-      await unit(ctx, ready).apply({});
-      const appliedRole = await ctx.objectClient(postgresRole, role.key).apply({
-        spec: role.spec,
-      });
-      const appliedDatabase = await ctx
-        .objectClient(postgresDatabase, database.key)
-        .apply({ spec: database.spec });
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    await unit(scope, dataDir);
+    await unit(scope, network);
+    await scope.apply(podmanSecret, superuserSecret.key, {
+      spec: superuserSecret.spec,
+    });
+    const appliedContainer = await unit(scope, container);
+    await unit(scope, ready);
+    const appliedRole = await scope.apply(postgresRole, role.key, {
+      spec: role.spec,
+    });
+    const appliedDatabase = await scope.apply(postgresDatabase, database.key, {
+      spec: database.spec,
+    });
 
-      return {
-        containerChanged: appliedContainer.changed,
-        roleChanged: appliedRole.changed,
-        databaseChanged: appliedDatabase.changed,
-      };
-    },
+    return {
+      containerChanged: appliedContainer.changed,
+      roleChanged: appliedRole.changed,
+      databaseChanged: appliedDatabase.changed,
+    };
   },
 });
