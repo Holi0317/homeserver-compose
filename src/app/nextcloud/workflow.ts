@@ -1,7 +1,7 @@
-import * as restate from "@restatedev/restate-sdk";
 import { podmanSecret } from "../../resource/podman/secret.ts";
 import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { database } from "./database.ts";
 import { dbSecret } from "./db-secret.ts";
 import { role } from "./role.ts";
@@ -21,28 +21,23 @@ export interface RunSummary {
  * placeholder provisioner for the Nextcloud stack — the container,
  * datadir, and ingress remain future waves.
  */
-export const appNextcloud = restate.workflow({
+export const appNextcloud = defineWorkflow({
   name: "AppNextcloud",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      const appliedRole = await ctx.objectClient(postgresRole, role.key).apply({
-        spec: role.spec,
-      });
-      const appliedDatabase = await ctx
-        .objectClient(postgresDatabase, database.key)
-        .apply({ spec: database.spec });
-      const appliedSecret = await ctx
-        .objectClient(podmanSecret, dbSecret.key)
-        .apply({ spec: dbSecret.spec });
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    const appliedRole = await scope.apply(postgresRole, role.key, {
+      spec: role.spec,
+    });
+    const appliedDatabase = await scope.apply(postgresDatabase, database.key, {
+      spec: database.spec,
+    });
+    const appliedSecret = await scope.apply(podmanSecret, dbSecret.key, {
+      spec: dbSecret.spec,
+    });
 
-      return {
-        roleChanged: appliedRole.changed,
-        databaseChanged: appliedDatabase.changed,
-        secretId: appliedSecret.secretId,
-      };
-    },
+    return {
+      roleChanged: appliedRole.changed,
+      databaseChanged: appliedDatabase.changed,
+      secretId: appliedSecret.secretId,
+    };
   },
 });
