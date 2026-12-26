@@ -4,10 +4,17 @@ import { defineModel } from "../../runtime/model.ts";
 import {
   execPsql,
   parsePgBoolean,
-  parsePipeRow,
   pgIdent,
   pgLiteral,
+  postgresCatalogQuery,
+  PostgresCatalogSchema,
+  type PostgresIdentity,
+  PostgresOid,
+  postgresTarget,
   PostgresTargetSpecSchema,
+  readPostgresCatalog,
+  type ResolvedPostgresTarget,
+  resolvePostgresTarget,
 } from "./_lib.ts";
 
 const NameSchema = z
@@ -28,12 +35,15 @@ export const PostgresDatabaseSpecSchema = z.strictObject({
 
 export type PostgresDatabaseSpec = z.input<typeof PostgresDatabaseSpecSchema>;
 type ResolvedPostgresDatabaseSpec = z.output<typeof PostgresDatabaseSpecSchema>;
+type PreparedPostgresDatabaseSpec = ResolvedPostgresDatabaseSpec &
+  ResolvedPostgresTarget;
 
 export interface PostgresDatabaseObserved {
   exists: boolean;
   database: string;
   ownerRole?: string;
   encoding?: string;
+  identity?: PostgresIdentity;
 }
 
 export interface PostgresDatabaseRefreshResult {
@@ -53,24 +63,35 @@ export interface PostgresDatabaseResource {
   spec: PostgresDatabaseSpec;
 }
 
-interface DatabaseRow {
-  database: string;
-  ownerRole: string;
-  encoding: string;
-}
+const DatabaseCatalogSchema = PostgresCatalogSchema.extend({
+  row: z
+    .strictObject({
+      database: z.string(),
+      ownerRole: z.string(),
+      encoding: z.string(),
+      oid: PostgresOid,
+    })
+    .nullable(),
+});
+type DatabaseInspection = z.output<typeof DatabaseCatalogSchema>;
+type DatabaseRow = NonNullable<DatabaseInspection["row"]>;
 
 const DestroyArgsSchema = z.strictObject({
   allowDestroy: z.boolean().default(false),
 });
 
 function databaseQuery(database: string): string {
-  return `SELECT datname, pg_get_userbyid(datdba), pg_encoding_to_char(encoding) FROM pg_database WHERE datname = ${pgLiteral(database)};`;
+  return postgresCatalogQuery(`
+    SELECT datname AS database, pg_catalog.pg_get_userbyid(datdba) AS "ownerRole",
+      pg_catalog.pg_encoding_to_char(encoding) AS encoding, oid::text AS oid
+    FROM pg_catalog.pg_database WHERE datname = ${pgLiteral(database)}
+  `);
 }
 
 async function inspectDatabase(
   ctx: Parameters<typeof execPsql>[0],
-  spec: ResolvedPostgresDatabaseSpec,
-): Promise<DatabaseRow | null> {
+  spec: PreparedPostgresDatabaseSpec,
+): Promise<DatabaseInspection> {
   const result = await execPsql(
     ctx,
     spec,
@@ -80,14 +101,12 @@ async function inspectDatabase(
       tuplesOnly: true,
     },
   );
-  const row = parsePipeRow(result.stdout);
-  if (!row || row.length !== 3) return null;
-  return { database: row[0], ownerRole: row[1], encoding: row[2] };
+  return readPostgresCatalog(DatabaseCatalogSchema, result.stdout);
 }
 
 function observedDatabase(
   spec: ResolvedPostgresDatabaseSpec,
-  row: DatabaseRow | null,
+  { row, systemIdentifier }: DatabaseInspection,
 ): PostgresDatabaseObserved {
   return {
     exists: row !== null,
@@ -95,6 +114,9 @@ function observedDatabase(
     ...(row === null
       ? {}
       : { ownerRole: row.ownerRole, encoding: row.encoding }),
+    ...(row && systemIdentifier
+      ? { identity: { systemIdentifier, oid: row.oid } }
+      : {}),
   };
 }
 
@@ -111,13 +133,13 @@ function databaseMatches(
 
 async function assertOwnerRole(
   ctx: Parameters<typeof execPsql>[0],
-  spec: ResolvedPostgresDatabaseSpec,
+  spec: PreparedPostgresDatabaseSpec,
 ): Promise<void> {
   const result = await execPsql(
     ctx,
     spec,
     "postgres",
-    `SELECT rolcanlogin::text FROM pg_roles WHERE rolname = ${pgLiteral(spec.ownerRole)};`,
+    `SELECT rolcanlogin::text FROM pg_catalog.pg_roles WHERE rolname = ${pgLiteral(spec.ownerRole)};`,
     { tuplesOnly: true },
   );
   const row = result.stdout.trim();
@@ -140,14 +162,22 @@ function createDatabaseSql(spec: ResolvedPostgresDatabaseSpec): string {
 export const postgresDatabase = defineModel({
   name: "PostgresDatabase",
   spec: PostgresDatabaseSpecSchema,
-  snapshotSpec: (spec) => ({ ...spec }),
+  resolveSpec: async (ctx, spec): Promise<PreparedPostgresDatabaseSpec> => ({
+    ...spec,
+    ...(await resolvePostgresTarget(ctx, spec.ssh)),
+  }),
+  snapshotSpec: ({
+    fingerprint: _fingerprint,
+    podmanUser: _podmanUser,
+    ...spec
+  }) => spec,
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<PostgresDatabaseRefreshResult> => {
-      const row = await inspectDatabase(ctx, spec);
+      const inspection = await inspectDatabase(ctx, spec);
       return {
-        converged: databaseMatches(spec, row),
-        observed: observedDatabase(spec, row),
+        converged: databaseMatches(spec, inspection.row),
+        observed: observedDatabase(spec, inspection),
       };
     },
   },
@@ -155,7 +185,7 @@ export const postgresDatabase = defineModel({
   apply: {
     handler: async ({ ctx, spec }): Promise<PostgresDatabaseApplyResult> => {
       await assertOwnerRole(ctx, spec);
-      const before = await inspectDatabase(ctx, spec);
+      const { row: before } = await inspectDatabase(ctx, spec);
       let changed = false;
       if (before === null) {
         await execPsql(ctx, spec, "postgres", createDatabaseSql(spec));
@@ -182,7 +212,7 @@ export const postgresDatabase = defineModel({
           changed = true;
         }
       }
-      const after = await inspectDatabase(ctx, spec);
+      const { row: after } = await inspectDatabase(ctx, spec);
       if (after === null) {
         throw new Error(
           `PostgreSQL database ${spec.database} was not found after apply`,
@@ -195,6 +225,15 @@ export const postgresDatabase = defineModel({
         encoding: after.encoding,
       };
     },
+  },
+  ownership: {
+    target: (spec) => postgresTarget(spec, spec.database),
+    destroySpec: z.never(),
+    protect: ({ database }) => database === "postgres",
+    // CREATE DATABASE cannot run inside a transaction and returns no catalog
+    // ID. A following probe can observe an OID, but cannot tie it to creation.
+    // Do not adopt a name or a post-create observation as removal authority.
+    bind: () => ({ kind: "unknown" }),
   },
 
   destroy: {
@@ -210,9 +249,10 @@ export const postgresDatabase = defineModel({
           "The bootstrap postgres database cannot be destroyed",
         );
       }
+      const target = await resolvePostgresTarget(ctx, spec.ssh);
       await execPsql(
         ctx,
-        spec,
+        { ...spec, ...target },
         "postgres",
         `DROP DATABASE IF EXISTS ${pgIdent(spec.database)};`,
       );

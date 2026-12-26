@@ -1,5 +1,11 @@
+import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
-import type { ExclusiveHandlerContext } from "../../runtime/model.ts";
+import {
+  modelErrorMessage,
+  type ExclusiveHandlerContext,
+  type ModelContext,
+} from "../../runtime/model.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
 import {
   sshTarget,
   type SshExecResult,
@@ -16,6 +22,81 @@ export const PostgresTargetSpecSchema = z.strictObject({
 });
 
 export type PostgresTargetSpec = z.input<typeof PostgresTargetSpecSchema>;
+
+export interface ResolvedPostgresTarget {
+  ssh: string;
+  fingerprint: string;
+  podmanUser: string;
+}
+
+export async function resolvePostgresTarget(
+  ctx: ModelContext,
+  ssh?: string,
+): Promise<ResolvedPostgresTarget> {
+  return await ctx.run("resolve-postgres-target", () => {
+    try {
+      const name = ssh ?? sshProfileRegistry.defaultName();
+      const profile = sshProfileRegistry.resolve(name);
+      return {
+        ssh: name,
+        fingerprint: profile.hostKeyFingerprint,
+        podmanUser: profile.sudo ? "root" : profile.user,
+      };
+    } catch (error) {
+      throw new TerminalError(modelErrorMessage(error));
+    }
+  });
+}
+
+export function postgresTarget(
+  spec: ResolvedPostgresTarget & {
+    containerName: string;
+  },
+  name: string,
+): string {
+  return JSON.stringify([
+    spec.fingerprint,
+    spec.podmanUser,
+    spec.containerName,
+    name,
+  ]);
+}
+
+const SystemIdentifier = z.string().regex(/^-?[1-9]\d{0,18}$/);
+export const PostgresOid = z.string().regex(/^[1-9]\d{0,9}$/);
+export const PostgresIdentity = z.strictObject({
+  systemIdentifier: SystemIdentifier,
+  oid: PostgresOid,
+});
+export type PostgresIdentity = z.output<typeof PostgresIdentity>;
+
+export const PostgresCatalogSchema = z.strictObject({
+  systemIdentifier: SystemIdentifier.nullable(),
+});
+
+/** Observe the cluster and the selected catalog row in the same SQL statement. */
+export function postgresCatalogQuery(rowQuery: string): string {
+  return `SELECT pg_catalog.json_build_object(
+    'systemIdentifier', CASE
+      WHEN pg_catalog.has_function_privilege('pg_catalog.pg_control_system()', 'EXECUTE')
+      THEN (SELECT system_identifier::text FROM pg_catalog.pg_control_system())
+    END,
+    'row', (SELECT pg_catalog.row_to_json(resource) FROM (${rowQuery}) AS resource)
+  );`;
+}
+
+export function readPostgresCatalog<T extends z.ZodType>(
+  schema: T,
+  stdout: string,
+): z.output<T> {
+  try {
+    return schema.parse(JSON.parse(stdout));
+  } catch {
+    throw new Error(
+      "Cannot verify PostgreSQL catalog response; check the server and psql output",
+    );
+  }
+}
 
 /** Quote a string as a safe single PostgreSQL identifier. */
 export function pgIdent(value: string): string {
@@ -108,29 +189,34 @@ export function parsePgBoolean(value: string): boolean {
   return value === "t" || value === "true";
 }
 
-export function parsePipeRow(stdout: string): string[] | null {
-  const row = stdout.trim();
-  return row ? row.split("|") : null;
-}
-
 /** Run psql with SQL piped through the SSH model's stdin transport. */
 export async function execPsql(
   ctx: ExclusiveHandlerContext,
-  spec: PostgresTargetSpec,
+  spec: PostgresTargetSpec & ResolvedPostgresTarget,
   database: string,
   sql: string,
   options: { tuplesOnly?: boolean } = {},
 ): Promise<SshExecResult> {
   const target: SshTarget = sshTarget(ctx, spec.ssh);
-  const flags = options.tuplesOnly ? ["-At"] : [];
+  const flags = options.tuplesOnly ? ["-qAt"] : [];
+  const psql = [
+    ...psqlCommand(spec.containerName ?? "postgres", database),
+    "-X",
+    ...flags,
+    "-v",
+    "ON_ERROR_STOP=1",
+  ];
   return await target.pipeExec({
     localPrefix: { text: `${sql}\n` },
     command: [
-      ...psqlCommand(spec.containerName ?? "postgres", database),
-      ...flags,
-      "-v",
-      "ON_ERROR_STOP=1",
+      "sh",
+      "-ec",
+      'if [ "$(id -un)" != "$1" ]; then echo "PostgreSQL Podman account changed" >&2; exit 1; fi; shift; exec "$@"',
+      "postgres-podman-account",
+      spec.podmanUser,
+      ...psql,
     ],
     timeoutSec: spec.timeoutSeconds ?? 300,
+    expectedHostKeyFingerprint: spec.fingerprint,
   });
 }
