@@ -1,7 +1,7 @@
 import * as restate from "@restatedev/restate-sdk";
 import type { FileResource } from "../../resource/file/service.ts";
-import { sshTarget } from "../../resource/ssh/service.ts";
-import { managedFile } from "../file.ts";
+import type { WorkflowScope } from "../../runtime/workflow.ts";
+import { applyManagedFile as managedFile } from "../file.ts";
 
 const ghosttyTerminfo = {
   key: "/usr/local/share/xterm-ghostty.terminfo",
@@ -15,11 +15,10 @@ const ghosttyTerminfo = {
 } satisfies FileResource;
 
 export async function installGhosttyTerminfo(
-  ctx: restate.WorkflowContext,
+  scope: WorkflowScope,
 ): Promise<void> {
-  await managedFile(ctx, ghosttyTerminfo).apply();
-  const target = sshTarget(ctx, ghosttyTerminfo.spec.ssh);
-  const result = await target.exec({
+  await managedFile(scope, ghosttyTerminfo);
+  const result = await scope.ssh(ghosttyTerminfo.spec.ssh).exec({
     command: ["tic", "-x", "-o", "/usr/share/terminfo", ghosttyTerminfo.key],
     okExitCodes: "any",
     timeoutSec: 60,
