@@ -28,6 +28,16 @@ const ownedSpec: SystemdUnitSpec = {
   state: "running",
   preventDestroy: false,
 };
+const networkSpec: SystemdUnitSpec = {
+  ...ownedSpec,
+  content: `[Network]\nDriver=bridge\n${UNIT_CONTENT}`,
+};
+const networkProof = {
+  name: "systemd-ingress",
+  id: "a".repeat(64),
+  created: "2026-01-01T00:00:00.000000001Z",
+  marker: "b".repeat(64),
+};
 
 function fakeContext(
   options: {
@@ -54,6 +64,9 @@ function fakeContext(
     matches: options.existing === true,
     links: [] as Array<{ path: string; target: string; identity: string }>,
     fail: "",
+    network: null as typeof networkProof | null,
+    networkBlocker: "",
+    failNetworkVerification: false,
   };
   let version = 1;
   const ctx = {
@@ -67,9 +80,17 @@ function fakeContext(
       if (model === file) {
         if (path !== unitFilePath(key)) throw new Error("wrong source path");
         return {
-          apply: async (input: { spec: unknown }) => {
+          apply: async (input: {
+            spec: unknown;
+            expectedIdentity?: string;
+          }) => {
             const spec = FileSpecSchema.parse(input.spec);
             events.push("upload");
+            if (
+              input.expectedIdentity !== undefined &&
+              input.expectedIdentity !== host.file
+            )
+              throw new Error("source incarnation changed before writing");
             if (options.fileError) {
               throw new Error(
                 `upload failed for ${"content" in spec ? spec.content : spec.sourcePath}`,
@@ -164,6 +185,39 @@ function fakeContext(
               }
               break;
             }
+            case "network-prepare":
+              if (host.network === null) {
+                host.network = { ...networkProof };
+                stdout = JSON.stringify({ proof: host.network });
+              } else {
+                stdout = JSON.stringify({
+                  blocked: "external Podman network already exists",
+                });
+              }
+              break;
+            case "network-check":
+              stdout = JSON.stringify({ ok: true });
+              break;
+            case "network-inspect":
+              stdout = JSON.stringify({ proof: host.network });
+              break;
+            case "network-retire":
+              if (host.networkBlocker) {
+                stdout = JSON.stringify({ blocked: host.networkBlocker });
+              } else {
+                const outcome = host.network ? "removed" : "alreadyAbsent";
+                host.network = null;
+                host.active = false;
+                stdout = JSON.stringify({ outcome });
+              }
+              break;
+            case "network-absent":
+              stdout = JSON.stringify(
+                host.failNetworkVerification
+                  ? { error: "cannot verify Podman network ID absence" }
+                  : { ok: true },
+              );
+              break;
             case "identify":
               stdout = JSON.stringify({
                 file: host.file && { identity: host.file },
@@ -387,9 +441,7 @@ it("preserves a pre-existing source and refuses changed source and link identiti
   expect(events).not.toContain("remove");
 });
 
-it("retains the default source protection on later apply and blocks network cleanup before SSH", async ({
-  expect,
-}) => {
+it("retains default source protection on later apply", async ({ expect }) => {
   const { ctx } = fakeContext();
   const { preventDestroy: _prevent, ...defaultSpec } = ownedSpec;
   const initial = await claimUnit(ctx, defaultSpec);
@@ -406,17 +458,88 @@ it("retains the default source protection on later apply and blocks network clea
     outcome: "blocked",
     reason: expect.stringMatching(/protected/),
   });
+});
 
-  const network = fakeContext({ key: "ingress.network" });
-  const { request } = await claimUnit(network.ctx);
-  const before = [...network.events];
+it("does not adopt a pre-existing runtime network and keeps standalone apply unchanged", async ({
+  expect,
+}) => {
+  const standalone = fakeContext({ key: "ingress.network" });
+  await routes.apply(standalone.ctx, { spec: networkSpec });
+  expect(
+    standalone.events.filter((event) => event.startsWith("network-")),
+  ).toEqual([]);
   await expect(
-    routes.destroyManaged(network.ctx, request),
-  ).resolves.toMatchObject({
-    outcome: "blocked",
-    reason: expect.stringMatching(/network.*consumer/),
+    routes.destroy(standalone.ctx, { spec: networkSpec }),
+  ).rejects.toThrow(/requires an owned runtime binding/);
+
+  const { ctx, host, events } = fakeContext({ key: "ingress.network" });
+  host.network = { ...networkProof, marker: "c".repeat(64) };
+  await expect(claimUnit(ctx, networkSpec)).rejects.toThrow(
+    /external Podman network/,
+  );
+  expect(host.network.marker).toBe("c".repeat(64));
+  expect(events).not.toContain("start");
+  expect(events).not.toContain("ln");
+  expect(await routes.ownershipStatus(ctx)).toMatchObject({
+    binding: "unknown",
+    phase: "provisional",
   });
-  expect(network.events).toEqual(before);
+});
+
+it("retains the claim and every artifact on a network consumer refusal", async ({
+  expect,
+}) => {
+  const { ctx, host, events } = fakeContext({ key: "ingress.network" });
+  const { claim, request } = await claimUnit(ctx, networkSpec);
+  expect(claim.binding).toBe("owned");
+  host.networkBlocker = "network is in use by Podman container stopped-client";
+  const artifacts = { ...host };
+  events.length = 0;
+  await expect(routes.destroyManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: /stopped-client/,
+  });
+  expect(host).toEqual(artifacts);
+  expect(events).toEqual(["identify", "show", "scan-links", "network-retire"]);
+  expect(await routes.ownershipStatus(ctx)).toEqual(claim);
+});
+
+it("keeps network retirement pending when final verification fails", async ({
+  expect,
+}) => {
+  const { ctx, host, events } = fakeContext({ key: "ingress.network" });
+  const { claim, request } = await claimUnit(ctx, networkSpec);
+  host.failNetworkVerification = true;
+  events.length = 0;
+  await expect(routes.destroyManaged(ctx, request)).rejects.toThrow(
+    /network ID absence/,
+  );
+  expect(host).toMatchObject({
+    network: null,
+    active: false,
+    file: null,
+    loaded: false,
+    links: [],
+  });
+  expect(events).not.toContain("stop");
+  expect(events).not.toContain("disable");
+  expect(await routes.ownershipStatus(ctx)).toEqual(claim);
+  expect(await routes.status(ctx)).not.toBeNull();
+  host.failNetworkVerification = false;
+  await expect(routes.destroyManaged(ctx, request)).resolves.toMatchObject({
+    outcome: "alreadyAbsent",
+  });
+  expect(await routes.ownershipStatus(ctx)).toBeNull();
+});
+
+it("checks Quadlet network retirement against local Podman and systemd command fixtures", ({
+  expect,
+}) => {
+  const script = fileURLToPath(
+    new URL("./quadlet-network.test.py", import.meta.url),
+  );
+  const result = spawnSync("python3", [script], { encoding: "utf8" });
+  expect(result.status, result.error?.message ?? result.stderr).toBe(0);
 });
 
 it("refuses an alias key or a different loaded fragment before writing", async ({

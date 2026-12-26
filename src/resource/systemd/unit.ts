@@ -48,6 +48,18 @@ const LINK_SCRIPT = readFileSync(
   new URL("./unit-links.py", import.meta.url),
   "utf8",
 );
+const NETWORK_SCRIPT = readFileSync(
+  new URL("./quadlet-network.py", import.meta.url),
+  "utf8",
+);
+const NetworkProof = z.strictObject({
+  name: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/),
+  id: z.string().regex(/^[a-f0-9]{64}$/),
+  created: z
+    .string()
+    .regex(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/),
+  marker: z.string().regex(/^[a-f0-9]{64}$/),
+});
 const LinkSchema = z.strictObject({
   path: z.string(),
   target: z.string().nullable(),
@@ -62,11 +74,13 @@ const UnitDestroySpec = LayoutSchema.extend({
   ssh: z.string().min(1),
   identity: FileIdentitySchema,
   links: z.array(LinkSchema),
+  network: NetworkProof.optional(),
 });
 type Link = z.output<typeof LinkSchema>;
 type Layout = z.output<typeof LayoutSchema>;
 type UnitArtifacts = z.output<typeof UnitDestroySpec>;
 type UnitExec = SshTarget["exec"];
+type NetworkProof = z.output<typeof NetworkProof>;
 interface ResolvedTarget {
   ssh: string;
   fingerprint: string;
@@ -363,13 +377,88 @@ async function setEnablement(
   }
 }
 
-function unsupported(key: string, layout: Layout): string | undefined {
-  if (key.endsWith(".network"))
-    return "Quadlet network retirement requires live consumer checks";
-  if (isQuadlet(key) && !key.endsWith(".container"))
+function unsupported(
+  key: string,
+  layout: Layout,
+  managed = false,
+): string | undefined {
+  if (key.endsWith(".network")) {
+    if (!managed)
+      return "Quadlet network retirement requires an owned runtime binding";
+    if (!/^[A-Za-z0-9][A-Za-z0-9_.-]*\.network$/.test(key))
+      return "this Quadlet network source mapping is unsupported";
+  } else if (isQuadlet(key) && !key.endsWith(".container")) {
     return "this Quadlet kind has no verified retirement contract";
+  }
   if (key.startsWith("/") || layout.service !== serviceUnitFor(key))
     return "custom unit mappings have no verified retirement contract";
+}
+
+const NetworkResult = z.union([
+  z.strictObject({
+    proof: NetworkProof.extend({
+      marker: NetworkProof.shape.marker.nullable(),
+    }).nullable(),
+  }),
+  z.strictObject({ outcome: z.enum(["removed", "alreadyAbsent"]) }),
+  z.strictObject({ blocked: z.string() }),
+  z.strictObject({ error: z.string() }),
+  z.strictObject({ ok: z.literal(true) }),
+]);
+type NetworkResult = z.output<typeof NetworkResult>;
+
+async function networkOperation(
+  exec: UnitExec,
+  action: "prepare" | "inspect" | "check" | "retire" | "absent",
+  { source, service, fragment }: Layout,
+  identity: string | null,
+  proof?: NetworkProof,
+  links?: Link[],
+): Promise<NetworkResult> {
+  const result = await exec({
+    command: ["python3", "-c", NETWORK_SCRIPT],
+    shell: {
+      env: {
+        ACTION: `network-${action}`,
+        NETWORK_REQUEST: JSON.stringify({
+          source,
+          service,
+          fragment,
+          identity,
+          proof,
+          links,
+        }),
+      },
+    },
+    timeoutSec: 120,
+  });
+  const checked = NetworkResult.parse(JSON.parse(result.stdout));
+  if ("error" in checked) throw new Error(checked.error);
+  return checked;
+}
+
+function networkProof(result: NetworkResult): NetworkProof | undefined {
+  return "proof" in result && result.proof?.marker
+    ? { ...result.proof, marker: result.proof.marker }
+    : undefined;
+}
+
+function sameNetwork(
+  current: NetworkProof | undefined,
+  expected: NetworkProof,
+) {
+  return (
+    current?.name === expected.name &&
+    current.id === expected.id &&
+    current.created === expected.created &&
+    current.marker === expected.marker
+  );
+}
+
+function requireNetworkCheck(result: NetworkResult) {
+  if ("blocked" in result) throw new TerminalError(result.blocked);
+  if (!("ok" in result))
+    throw new Error("could not verify Quadlet network state");
 }
 
 function fileSpec(spec: SystemdUnitSpec & ResolvedTarget, content: string) {
@@ -387,11 +476,21 @@ function fileSpec(spec: SystemdUnitSpec & ResolvedTarget, content: string) {
 async function retireUnit(
   ctx: restate.ObjectContext,
   target: ResolvedTarget,
-  artifacts: Layout & { identity: string | null; links: Link[] },
+  artifacts: Layout & {
+    identity: string | null;
+    links: Link[];
+    network?: NetworkProof;
+  },
 ): Promise<DestroyResult> {
-  const { source, fragment, service, identity, links } = artifacts;
-  const reason = unsupported(ctx.key, artifacts);
+  const { source, fragment, service, identity, links, network } = artifacts;
+  const isNetwork = ctx.key.endsWith(".network");
+  const reason = unsupported(ctx.key, artifacts, true);
   if (reason) return { outcome: "blocked", reason };
+  if (isNetwork && network === undefined)
+    return {
+      outcome: "blocked",
+      reason: "no verified Podman network incarnation was bound",
+    };
   const current = await identifyFile(ctx, source, target);
   if (current !== null && current !== identity) {
     return { outcome: "blocked", reason: "unit source incarnation changed" };
@@ -411,10 +510,26 @@ async function retireUnit(
       reason: "unit has an unowned or changed enablement link",
     };
   }
+  let removedNetwork = false;
+  if (network) {
+    const checked = await networkOperation(
+      exec,
+      "retire",
+      artifacts,
+      identity,
+      network,
+      liveLinks,
+    );
+    if ("blocked" in checked)
+      return { outcome: "blocked", reason: checked.blocked };
+    if (!("outcome" in checked))
+      throw new Error("could not verify network retirement");
+    removedNetwork = checked.outcome === "removed";
+  }
   if (current === null && running === null && liveLinks.length === 0)
-    return { outcome: "alreadyAbsent" };
+    return { outcome: removedNetwork ? "removed" : "alreadyAbsent" };
 
-  if (running) {
+  if (running && !network) {
     await exec({
       command: ["systemctl", "stop", "--", service],
       timeoutSec: 600,
@@ -433,8 +548,11 @@ async function retireUnit(
   // Disable exactly the links this unit owns. systemctl disable may remove
   // additional links or follow Also= into a different service.
   const disabled = await unitLinks(exec, artifacts, links);
-  if ("blocked" in disabled)
+  if ("blocked" in disabled) {
+    if (removedNetwork)
+      throw new Error(`Podman network removed, but ${disabled.blocked}`);
     return { outcome: "blocked", reason: disabled.blocked };
+  }
   if (disabled.links.length !== 0)
     throw new Error(`could not verify that ${service} was disabled`);
   if (identity !== null) {
@@ -442,7 +560,11 @@ async function retireUnit(
       ssh: target.ssh,
       identity,
     });
-    if (result.outcome === "blocked") return result;
+    if (result.outcome === "blocked") {
+      if (removedNetwork)
+        throw new Error(`Podman network removed, but ${result.reason}`);
+      return result;
+    }
   }
   await exec({ command: ["systemctl", "daemon-reload"] });
   if (
@@ -452,6 +574,10 @@ async function retireUnit(
   ) {
     throw new Error(`could not verify retirement of ${service}`);
   }
+  if (network)
+    requireNetworkCheck(
+      await networkOperation(exec, "absent", artifacts, identity, network),
+    );
   return { outcome: "removed" };
 }
 
@@ -541,10 +667,21 @@ export const systemdUnit = defineModel({
 
   apply: {
     args: UnitApplyArgsSchema,
-    handler: async ({ ctx, key, spec, args }): Promise<UnitApplyResult> => {
+    handler: async ({
+      ctx,
+      key,
+      spec,
+      args,
+      management,
+      managedBinding,
+    }): Promise<UnitApplyResult> => {
       const { action, force } = args;
       const layout = unitLayout(key, spec.serviceUnit);
       const exec = unitExec(ctx, spec);
+      const previous =
+        managedBinding === undefined
+          ? undefined
+          : UnitDestroySpec.parse(managedBinding);
       let written;
       if (spec.content !== undefined) {
         if (isQuadlet(key) && spec.enabled !== undefined)
@@ -566,10 +703,44 @@ export const systemdUnit = defineModel({
         });
         written = await ctx.objectClient(file, layout.source).apply({
           spec: fileSpec(spec, spec.content),
+          ...(previous && { expectedIdentity: previous.identity }),
         });
       }
       const changed = written?.changed ?? false;
       await exec({ command: ["systemctl", "daemon-reload"] });
+      let expectedNetwork = previous?.network;
+      const manageNetwork =
+        management !== undefined &&
+        key.endsWith(".network") &&
+        !unsupported(key, layout, true);
+      if (manageNetwork && written && expectedNetwork) {
+        requireNetworkCheck(
+          await networkOperation(
+            exec,
+            "check",
+            layout,
+            written.identity,
+            expectedNetwork,
+          ),
+        );
+      } else if (
+        manageNetwork &&
+        management === "managed" &&
+        written?.created &&
+        spec.preventDestroy === false &&
+        spec.state === "running"
+      ) {
+        const prepared = await networkOperation(
+          exec,
+          "prepare",
+          layout,
+          written.identity,
+        );
+        if ("blocked" in prepared) throw new TerminalError(prepared.blocked);
+        expectedNetwork = networkProof(prepared);
+        if (!expectedNetwork)
+          throw new Error("could not verify creation of the Quadlet network");
+      }
       let links: Link[] = [];
       if (spec.enabled !== undefined) {
         const before =
@@ -607,6 +778,15 @@ export const systemdUnit = defineModel({
         }
         executedAction = action;
       }
+      let network: NetworkProof | undefined;
+      if (manageNetwork && written && expectedNetwork) {
+        const observed = networkProof(
+          await networkOperation(exec, "inspect", layout, written.identity),
+        );
+        if (!sameNetwork(observed, expectedNetwork))
+          throw new Error("could not verify the Quadlet network after apply");
+        network = expectedNetwork;
+      }
       return {
         changed,
         action: executedAction,
@@ -617,6 +797,7 @@ export const systemdUnit = defineModel({
             identity: written.identity,
             created: written.created,
             links,
+            ...(network && { network }),
           },
         }),
       };
@@ -637,9 +818,8 @@ export const systemdUnit = defineModel({
       const layout = unitLayout(key, spec.serviceUnit);
       const reason = unsupported(key, layout);
       if (reason) throw new TerminalError(reason);
-      const target = await resolveTarget(ctx, spec.ssh);
       const observed = await ctx.objectClient(file, layout.source).refresh({
-        spec: fileSpec({ ...spec, ...target }, spec.content),
+        spec: fileSpec(spec, spec.content),
       });
       const identity = observed.observed.identity;
       if (identity !== null && !observed.converged) {
@@ -651,10 +831,10 @@ export const systemdUnit = defineModel({
             `/etc/systemd/system/${wantedBy}.wants/${layout.service}`,
         ),
       );
-      const links = (await readLinks(unitExec(ctx, target), layout)).filter(
+      const links = (await readLinks(unitExec(ctx, spec), layout)).filter(
         (link) => declared.has(link.path) && link.target === layout.fragment,
       );
-      const result = await retireUnit(ctx, target, {
+      const result = await retireUnit(ctx, spec, {
         ...layout,
         identity,
         links,
@@ -686,6 +866,16 @@ export const systemdUnit = defineModel({
         throw new TerminalError("unit source incarnation changed");
       }
       const exec = unitExec(ctx, spec);
+      if (destroySpec.network)
+        requireNetworkCheck(
+          await networkOperation(
+            exec,
+            "check",
+            layout,
+            identity,
+            destroySpec.network,
+          ),
+        );
       if (spec.content === undefined) {
         const loaded = await showUnit(exec, layout.service);
         if (
@@ -705,10 +895,12 @@ export const systemdUnit = defineModel({
         }
       }
     },
-    bind: ({ spec, applied, refreshed, previous }) => {
+    bind: ({ key, spec, applied, refreshed, previous }) => {
       if (spec.content === undefined) return { kind: "external" };
       if (!applied.artifacts) return { kind: "unknown" };
       const { created, ...artifacts } = applied.artifacts;
+      if (key.endsWith(".network") && !artifacts.network)
+        return { kind: "unknown" };
       if (
         artifacts.identity !== refreshed.observed.sourceIdentity ||
         artifacts.fragment !== refreshed.observed.fragment ||
