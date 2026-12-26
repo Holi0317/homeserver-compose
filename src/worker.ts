@@ -26,6 +26,7 @@ import { zitadelGrant } from "./resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "./resource/zitadel/oidc-app.ts";
 import { zitadelProject } from "./resource/zitadel/project.ts";
 import { zitadelRole } from "./resource/zitadel/role.ts";
+import { workflowDispatch, workflowOwner } from "./runtime/workflow.ts";
 
 /**
  * Restate worker endpoint for migrated apps. One kind object per resource
@@ -34,6 +35,8 @@ import { zitadelRole } from "./resource/zitadel/role.ts";
  */
 void restate.serve({
   services: [
+    workflowOwner,
+    workflowDispatch,
     caddyConfig,
     systemdUnit,
     podmanSecret,
