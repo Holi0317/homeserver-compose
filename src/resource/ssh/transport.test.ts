@@ -15,13 +15,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { Server as SshServer, utils, type Connection } from "ssh2";
 import { RUNNER_SOURCE_PATH, RUNNER_VERSION, runnerSha256 } from "./runner.ts";
-import {
-  exec,
-  execLocal,
-  pipeIntoSsh,
-  writeFile,
-  type SshProfile,
-} from "./transport.ts";
+import { exec, pipeIntoSsh, writeFile, type SshProfile } from "./transport.ts";
 
 /**
  * The tests run the real runner: the fake SSH server pipes each channel
@@ -353,20 +347,6 @@ describe("privilege", () => {
   });
 });
 
-it("passes hostile local arguments literally without a shell", async ({
-  expect,
-}) => {
-  const value = "$(echo injected); 'quoted' $HOME";
-  const result = await execLocal([
-    process.execPath,
-    "-e",
-    "process.stdout.write(process.argv[1])",
-    value,
-  ]);
-  expect(result.stdout).toBe(value);
-  expect(result.exitCode).toBe(0);
-});
-
 it("carries remote data in the request, never in shell source", async ({
   expect,
 }) => {
@@ -434,25 +414,15 @@ it("stages scripts and runs them under the named interpreter", async ({
   }
 });
 
-it("streams a local producer through the runner", async ({ expect }) => {
+it("sends exact stdin bytes after the runner request", async ({ expect }) => {
   const server = await commandServer();
   try {
-    const streamed = await pipeIntoSsh(
-      server.profile,
-      {
-        argv: [process.execPath, "-e", "process.stdout.write('a\\r\\nb\\n')"],
-        stripNewlines: true,
-      },
-      ["cat"],
-    );
-    expect(streamed.stdout).toBe("ab");
-    await expect(
-      pipeIntoSsh(
-        server.profile,
-        { argv: [process.execPath, "-e", "process.exit(7)"] },
-        ["cat"],
-      ),
-    ).rejects.toThrow(/Local producer failed/);
+    const stdin = "first\r\nsecond\0é\n";
+    const result = await pipeIntoSsh(server.profile, stdin, ["cat"]);
+    expect(result).toEqual({ stdout: stdin, stderr: "", exitCode: 0 });
+    const recorded = Buffer.concat(server.execs.at(-1)!.stdin);
+    const bodyOffset = 4 + recorded.readUInt32BE(0);
+    expect(recorded.subarray(bodyOffset)).toEqual(Buffer.from(stdin));
   } finally {
     server.close();
   }

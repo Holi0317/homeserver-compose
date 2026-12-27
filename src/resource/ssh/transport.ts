@@ -1,6 +1,4 @@
 import { createHash } from "node:crypto";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { pipeline, Transform } from "node:stream";
 import * as z from "zod";
 import {
   Client,
@@ -93,34 +91,6 @@ export interface SshRunOptions {
  *   `pipeExec`, never in argv or script source.
  */
 export type RemoteCommand = string[] | { script: string };
-export type LocalProducer =
-  { argv: string[]; stripNewlines?: boolean } | { text: string };
-
-interface Exit {
-  code?: number;
-  signal?: string;
-  killed?: boolean;
-}
-
-function exitFromError(
-  error: Error,
-  resolve: (result: RemoteRunResult) => void,
-  reject: (error: Error) => void,
-  stdout: string,
-  stderr: string,
-): void {
-  const exit = error as Exit;
-  if (exit.code !== undefined && exit.code !== null) {
-    resolve({ stdout, stderr, exitCode: exit.code });
-    return;
-  }
-  if (exit.signal !== undefined) {
-    // Timeout or killed connection: retriable, not terminal.
-    resolve({ stdout, stderr, exitCode: null });
-    return;
-  }
-  reject(error);
-}
 
 export interface RemoteRunResult {
   stdout: string;
@@ -303,10 +273,10 @@ interface ChannelRun {
   command: string;
   /** Wall-clock limit of the run, in seconds. */
   timeoutSec: number;
-  /** Output limit of stdout, stderr and any local producer error output. */
+  /** Combined stdout and stderr limit. */
   maxBuffer: number;
-  /** Local argv producer or literal stdin piped into the channel. */
-  localPrefix?: LocalProducer;
+  /** UTF-8 payload forwarded to the remote command's stdin. */
+  stdin?: string;
   /** Runner request bytes written before any stdin payload. */
   requestPrefix?: Buffer;
   /** Nonce of the runner result trailer on stderr. */
@@ -324,17 +294,15 @@ function executeOnConnection(
   async function runChannel(): Promise<RemoteRunResult> {
     const stdout: Buffer[] = [];
     const stderr: Buffer[] = [];
-    const localStderr: Buffer[] = [];
     let outputBytes = 0;
     let exitCode: number | null = null;
-    let producer: ChildProcess | undefined;
     let channel: ClientChannel | undefined;
     let timer: NodeJS.Timeout | undefined;
     let settled = false;
 
     const result = (): RemoteRunResult => ({
       stdout: Buffer.concat(stdout).toString("utf8"),
-      stderr: Buffer.concat([...localStderr, ...stderr]).toString("utf8"),
+      stderr: Buffer.concat(stderr).toString("utf8"),
       exitCode,
     });
 
@@ -348,7 +316,6 @@ function executeOnConnection(
 
     const fail = (error: Error): void =>
       complete(() => {
-        producer?.kill("SIGTERM");
         channel?.close();
         reject(error);
       });
@@ -367,7 +334,6 @@ function executeOnConnection(
     if (run.timeoutSec > 0) {
       timer = setTimeout(() => {
         complete(() => {
-          producer?.kill("SIGTERM");
           channel?.close();
           resolve({ ...result(), exitCode: null });
         });
@@ -393,7 +359,7 @@ function executeOnConnection(
       ch.on("error", (error: Error) => {
         const code = (error as NodeJS.ErrnoException).code;
         if (
-          run.localPrefix !== undefined &&
+          run.stdin !== undefined &&
           (code === "EPIPE" || code === "ERR_STREAM_DESTROYED")
         ) {
           return;
@@ -404,70 +370,6 @@ function executeOnConnection(
       ch.on("exit" as string, (code: number | null, signal?: string) => {
         exitCode = signal === undefined ? code : null;
       });
-
-      let producerDone: Promise<void> | undefined;
-      if (run.requestPrefix !== undefined) ch.write(run.requestPrefix);
-      if (run.localPrefix === undefined) {
-        ch.end();
-      } else if ("text" in run.localPrefix) {
-        ch.end(run.localPrefix.text);
-      } else {
-        const [binary, ...args] = run.localPrefix.argv;
-        const child = spawn(binary, args, {
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        producer = child;
-        child.once("error", fail);
-        child.stderr?.on("data", (data: Buffer | string) =>
-          append(localStderr, data),
-        );
-        child.stderr?.on("error", fail);
-        const producerClosed = Promise.withResolvers<void>();
-        child.once("close", (code, signal) => {
-          if (code !== 0 || signal !== null) {
-            fail(
-              new Error(
-                `Local producer failed (exit ${code}, signal ${signal})`,
-              ),
-            );
-          }
-          producerClosed.resolve();
-        });
-        producerDone = producerClosed.promise;
-        const source = child.stdout;
-        if (source !== null) {
-          const filter = run.localPrefix.stripNewlines
-            ? new Transform({
-                transform(chunk: Buffer, _encoding, callback) {
-                  callback(
-                    null,
-                    Buffer.from(
-                      chunk.filter((byte) => byte !== 10 && byte !== 13),
-                    ),
-                  );
-                },
-              })
-            : undefined;
-          pipeline(
-            filter === undefined ? source : source.pipe(filter),
-            ch,
-            (error) => {
-              // A closed channel stops the pipe; the producer's close event
-              // reports that case as a failure.
-              if (error === null || error === undefined) return;
-              const code = (error as NodeJS.ErrnoException).code;
-              if (
-                code === "ERR_STREAM_PREMATURE_CLOSE" ||
-                code === "EPIPE" ||
-                code === "ERR_STREAM_DESTROYED"
-              ) {
-                return;
-              }
-              fail(error);
-            },
-          );
-        }
-      }
 
       const closed = Promise.withResolvers<void>();
       ch.once("close" as string, (code: number | null, signal?: string) => {
@@ -481,24 +383,17 @@ function executeOnConnection(
         ) {
           exitCode = code;
         }
-        // The remote side is gone. Stop a producer that is still writing;
-        // its close handler reports the failure.
-        if (
-          producer !== undefined &&
-          producer.exitCode === null &&
-          producer.signalCode === null
-        ) {
-          producer.kill("SIGTERM");
-        }
         closed.resolve();
       });
-      await Promise.all([closed.promise, producerDone ?? Promise.resolve()]);
+      if (run.requestPrefix !== undefined) ch.write(run.requestPrefix);
+      ch.end(run.stdin);
+      await closed.promise;
       if (connection.dead) {
         throw new Error("SSH connection closed before the command completed");
       }
       if (run.nonce === undefined) return result();
       // The trailer, not the channel exit status, is the runner's answer.
-      return runnerChannelResult(run.nonce, stdout, localStderr, stderr);
+      return runnerChannelResult(run.nonce, stdout, stderr);
     } finally {
       clearTimeout(timer);
     }
@@ -513,7 +408,6 @@ function executeOnConnection(
 function runnerChannelResult(
   nonce: string,
   stdout: Buffer[],
-  localStderr: Buffer[],
   stderr: Buffer[],
 ): RemoteRunResult {
   const remoteStderr = Buffer.concat(stderr);
@@ -536,7 +430,7 @@ function runnerChannelResult(
   }
   return {
     stdout: Buffer.concat(stdout).toString("utf8"),
-    stderr: Buffer.concat([...localStderr, childStderr]).toString("utf8"),
+    stderr: childStderr.toString("utf8"),
     exitCode: result.exitCode,
   };
 }
@@ -636,41 +530,10 @@ export async function exec(
   });
 }
 
-/** Run one shell command locally on the laptop (op CLI, pipes into ssh). */
-export async function execLocal(
-  command: string[],
-  { timeoutSec = 300 }: { timeoutSec?: number } = {},
-): Promise<RemoteRunResult> {
-  const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
-  execFile(
-    command[0],
-    command.slice(1),
-    { timeout: timeoutSec * 1000, maxBuffer: 16 * 1024 * 1024 },
-    (error, stdout, stderr) => {
-      if (error === undefined || error === null) {
-        resolve({ stdout, stderr, exitCode: 0 });
-        return;
-      }
-      exitFromError(error, resolve, reject, stdout, stderr);
-    },
-  );
-  return promise;
-}
-
-export async function checkedExecLocal(
-  command: string[],
-  options: { okExitCodes?: number[] | "any"; timeoutSec?: number } = {},
-): Promise<RemoteRunResult> {
-  const { okExitCodes, ...rest } = options;
-  const result = await execLocal(command, rest);
-  assertOk(command[0], result, okExitCodes);
-  return result;
-}
-
-/** Run a local shell prefix and stream its stdout into a remote command. */
+/** Run a remote command with the given UTF-8 stdin payload. */
 export async function pipeIntoSsh(
   profile: SshProfile,
-  localPrefix: LocalProducer,
+  stdin: string,
   remoteCommand: RemoteCommand,
   { timeoutSec = 120, shell }: SshRunOptions = {},
 ): Promise<RemoteRunResult> {
@@ -685,7 +548,7 @@ export async function pipeIntoSsh(
       command: runnerInvocation(profile),
       timeoutSec,
       maxBuffer: 1024 * 1024,
-      localPrefix,
+      stdin,
       requestPrefix: payload,
       nonce,
     });
@@ -824,10 +687,10 @@ export interface SshTransport {
     command: RemoteCommand,
     options: SshRunOptions,
   ): Promise<RemoteRunResult>;
-  /** Run a local command and pipe its stdout into a remote command. */
+  /** Run one command with a UTF-8 stdin payload. */
   pipe(
     profile: SshProfile,
-    localPrefix: LocalProducer,
+    stdin: string,
     remoteCommand: RemoteCommand,
     options: SshRunOptions,
   ): Promise<RemoteRunResult>;
@@ -850,8 +713,7 @@ export interface SshTransport {
 /** The transport backed by the ssh2 client. */
 export const nodeSshTransport: SshTransport = {
   exec: (profile, command, options) => exec(profile, command, options),
-  pipe: (profile, localPrefix, remoteCommand, options) =>
-    pipeIntoSsh(profile, localPrefix, remoteCommand, options),
+  pipe: pipeIntoSsh,
   writeFile: (profile, remotePath, content, options) =>
     writeFile(profile, remotePath, content, options),
   probe: (profile) => probeHost(profile),

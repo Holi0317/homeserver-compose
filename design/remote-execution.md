@@ -105,10 +105,12 @@ Model authors compose a command in this order:
 3. **Bulk data and secrets travel on stdin** (`pipeExec`), never in argv,
    env, or script source.
 
-One honest exception: env is word-valued, so a *dynamic argument list* cannot
-ride in env cleanly. Build argv mode instead. Only a stdin-secret requirement
-(as in `valkey/_lib.ts`, where the credential must reach a container-local
-CLI without crossing argv) justifies quoted interpolation in a script.
+Use argv mode for a dynamic argument list rather than interpolating it into a
+script. Pass a logical secret reference or a `{{secret:name}}` template as
+`pipeExec` input. The SSH activity resolves it through the worker's secret
+store and sends only the resulting bytes on stdin. Literal text is passed
+unchanged; a single secret reference can explicitly strip CR and LF (as
+Podman secret creation does). Templates preserve their separators and newlines.
 
 The runner is the transport's execution substrate and belongs to the
 transport owner.
@@ -215,6 +217,10 @@ references resolved inside the consuming run step. They must not appear in
 temporary file names, or constructed errors. Shell and SQL quoting remain
 mandatory at their respective domain boundaries. Secret payloads travel on
 the channel's stdin, never in argv or env.
+
+Commands that consume secrets must emit only safe metadata on success. SSH
+scrubs verbatim echoes from successful stdout and discards stderr, unsuccessful
+stdout, and raw transport exceptions before the Restate journal.
 
 ### Remote work remains auditable and testable
 

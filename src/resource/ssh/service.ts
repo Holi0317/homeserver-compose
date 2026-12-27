@@ -11,7 +11,6 @@ import {
   assertOk,
   nodeSshTransport,
   SshProfileSchema,
-  type LocalProducer,
   type ShellSpec,
   type SshProfile,
   type SshRunOptions,
@@ -92,17 +91,11 @@ export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
 export const SshPipeArgsSchema = SshCommandArgsSchema.extend({
-  /** Local producer, logical secret reference, or optionally templated text. */
+  /** Literal text, a logical secret reference, or text with secret bindings. */
   localPrefix: z.union([
     z.strictObject({
-      argv: z
-        .array(z.string())
-        .min(1)
-        .refine((argv) => argv[0].length > 0),
-      stripNewlines: z.boolean().optional(),
-    }),
-    z.strictObject({
       secretRef: SecretRefSchema,
+      /** Remove every CR and LF from the resolved value before sending it. */
       stripNewlines: z.boolean().optional(),
     }),
     z.strictObject({
@@ -164,7 +157,7 @@ export interface SshProbeResult {
 export interface SshTarget {
   /** Run one command on the target host. */
   exec(args: SshExecArgs): Promise<SshExecResult>;
-  /** Run a local command and pipe its stdout into a remote command. */
+  /** Run one command with literal or secret-backed stdin. */
   pipeExec(args: SshPipeArgs): Promise<SshExecResult>;
   /** Write a file on the target host over SFTP. */
   writeFile(args: SshWriteFileArgs): Promise<void>;
@@ -290,19 +283,22 @@ export function createSshModel(
           );
           const result = await ctx.run("pipe-exec", async () => {
             const input = args.localPrefix;
-            const pipe = (prefix: LocalProducer) =>
-              transport.pipe(profile, prefix, args.command, runOptions(args));
-            if ("argv" in input) return await pipe(input);
+            const options = runOptions(args);
             if ("text" in input && input.secretReferences === undefined) {
               const text = await resolveSecretTemplate(input.text, {}, (ref) =>
                 secrets.resolve(ref),
               );
-              return await pipe({ text });
+              return await transport.pipe(profile, text, args.command, options);
             }
 
             const resolved = new Set<string>();
             const resolve = async (ref: string) => {
-              const value = await secrets.resolve(ref);
+              let value: string;
+              try {
+                value = await secrets.resolve(ref);
+              } catch {
+                throw new Error(`Unable to resolve SSH stdin secret (${ref})`);
+              }
               if (value !== "") resolved.add(value);
               return value;
             };
@@ -322,8 +318,16 @@ export function createSshModel(
             }
 
             try {
-              const { exitCode, stdout } = await pipe({ text });
-              let safeOutput = exitCode === 0 ? stdout : "";
+              const { exitCode, stdout } = await transport.pipe(
+                profile,
+                text,
+                args.command,
+                options,
+              );
+              if (exitCode !== 0) return { exitCode, stdout: "", stderr: "" };
+              // Secret-consuming commands must project only safe metadata on
+              // success. Discard diagnostics and scrub verbatim echoes here.
+              let safeOutput = stdout;
               for (const value of resolved) {
                 safeOutput = safeOutput.replaceAll(value, "[redacted]");
               }

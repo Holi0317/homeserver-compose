@@ -204,6 +204,16 @@ it("converges the Grafana dashboard with the checked-in bytes", async ({
   expect(snapshot?.desired.spec).not.toHaveProperty("content");
 });
 
+it("uploads the terminfo source as exact stdin text", async ({ expect }) => {
+  const sourcePath = "terminfo/xterm-ghostty";
+  const content = await readFile(join(filesRoot, sourcePath), "utf8");
+  const { ctx, writes } = fakeContext();
+  await routes.object.apply(ctx, {
+    spec: { sourcePath, owner: "0", group: "0" },
+  });
+  expect(writes.map((write) => write.content)).toEqual([content]);
+});
+
 it("observes new source bytes only on the next invocation", async ({
   expect,
 }) => {

@@ -5,13 +5,16 @@ import type * as z from "zod";
 import { modelRoutes } from "../../runtime/model.ts";
 import { createSshProfileRegistry } from "./profiles.ts";
 import type {
-  LocalProducer,
   RemoteCommand,
   SshProfile,
   SshRunOptions,
   SshTransport,
 } from "./transport.ts";
-import { createSshModel, type SshExecArgsSchema } from "./service.ts";
+import {
+  createSshModel,
+  type SshExecArgsSchema,
+  SshPipeArgsSchema,
+} from "./service.ts";
 
 const FINGERPRINT = `SHA256:${"A".repeat(43)}`;
 
@@ -29,7 +32,7 @@ interface RecordedCall {
   kind: "exec" | "pipe" | "writeFile" | "probe";
   profile: SshProfile;
   command?: RemoteCommand;
-  localPrefix?: LocalProducer;
+  stdin?: string;
   path?: string;
   content?: string;
   options: SshRunOptions & {
@@ -48,18 +51,18 @@ function fakeTransport(
   const answer = {
     stdout: result.stdout ?? "",
     stderr: result.stderr ?? "",
-    exitCode: result.exitCode ?? 0,
+    exitCode: result.exitCode === undefined ? 0 : result.exitCode,
   };
   const transport: SshTransport = {
     exec: async (profile, command, options) => {
       calls.push({ kind: "exec", profile, command, options });
       return answer;
     },
-    pipe: async (profile, localPrefix, remoteCommand, options) => {
+    pipe: async (profile, stdin, remoteCommand, options) => {
       calls.push({
         kind: "pipe",
         profile,
-        localPrefix,
+        stdin,
         command: remoteCommand,
         options,
       });
@@ -239,38 +242,55 @@ it("writeFile hands the content and the mode to the transport", async ({
   expect(calls[0].options.group).toBe("65534");
 });
 
-it("pipeExec pipes a local command into the remote one", async ({ expect }) => {
-  const { transport, calls } = fakeTransport({ stdout: "secret-id" });
+it("pipes literal text without altering newlines or command output", async ({
+  expect,
+}) => {
+  const { transport, calls } = fakeTransport({
+    stdout: "result\n",
+    stderr: "notice\n",
+  });
   const { ssh } = createSshModel(transport, testRegistry());
-
+  const text = "literal\r\n\n";
   const result = await modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
     spec: { profile: "athena" },
-    localPrefix: { argv: ["op", "read", "--", "reference"] },
-    command: ["podman", "secret", "create", "-"],
+    localPrefix: { text },
+    command: ["cat"],
   });
 
-  expect(result.stdout).toBe("secret-id");
-  expect(calls[0].kind).toBe("pipe");
-  expect(calls[0].localPrefix).toEqual({
-    argv: ["op", "read", "--", "reference"],
-  });
-  expect(calls[0].command).toEqual(["podman", "secret", "create", "-"]);
+  expect(calls[0].stdin).toBe(text);
+  expect(result).toMatchObject({ stdout: "result\n", stderr: "notice\n" });
 });
 
-it("pipeExec does not open a producer on a remapped SSH profile", async ({
+it("pipeExec does not resolve secrets on a remapped SSH profile", async ({
   expect,
 }) => {
   const { transport, calls } = fakeTransport();
-  const { ssh } = createSshModel(transport, testRegistry());
+  const lookups: string[] = [];
+  const { ssh } = createSshModel(transport, testRegistry(), {
+    resolve: async (ref) => {
+      lookups.push(ref);
+      return "fake-secret-value";
+    },
+    verify: async () => undefined,
+  });
   await expect(
     modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
       spec: { profile: "athena" },
-      localPrefix: { text: "contents" },
+      localPrefix: { secretRef: "podman/example" },
       command: ["cat"],
       expectedHostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
     }),
   ).rejects.toThrow(/no longer resolves to the expected host/);
+  expect(lookups).toEqual([]);
   expect(calls).toHaveLength(0);
+});
+
+it("rejects a local argv producer as SSH stdin", ({ expect }) => {
+  const result = SshPipeArgsSchema.safeParse({
+    localPrefix: { argv: ["op", "read", "--", "reference"] },
+    command: ["cat"],
+  });
+  expect(result.success).toBe(false);
 });
 
 it("pipes a logical secret without journaling echoed bytes", async ({
@@ -294,9 +314,66 @@ it("pipes a logical secret without journaling echoed bytes", async ({
     },
   );
 
-  expect(calls[0].localPrefix).toEqual({ text: "fake-secret-value" });
+  expect(calls[0].stdin).toBe("fake-secret-value");
   expect(result.stdout).toBe("id\n[redacted]");
+  expect(result.stderr).toBe("");
   expect(JSON.stringify(journal)).not.toContain("fake-secret-value");
+});
+
+it.for([7, null])(
+  "keeps failed secret command output out of the journal (exit %s)",
+  async (exitCode, { expect }) => {
+    const admin = "fake-admin-sentinel\r\n";
+    const password = "fake-user-sentinel\n";
+    const { transport, calls } = fakeTransport({
+      stdout: `partial output: ${admin}${password}`,
+      stderr: `diagnostic: ${password}`,
+      exitCode,
+    });
+    const { ssh } = createSshModel(transport, testRegistry(), {
+      resolve: async (ref) =>
+        ref === "valkey/admin-password" ? admin : password,
+      verify: async () => undefined,
+    });
+    const journal: unknown[] = [];
+    await expect(
+      modelRoutes(ssh).object.pipeExec(fakeContext("athena", journal), {
+        spec: { profile: "athena" },
+        localPrefix: {
+          text: "{{secret:admin}}\0{{secret:password}}",
+          secretReferences: {
+            admin: "valkey/admin-password",
+            password: "valkey/user-password",
+          },
+        },
+        command: ["valkey-cli", "ping"],
+      }),
+    ).rejects.toThrow(exitCode === null ? "timeout/kill" : "exit 7");
+    expect(calls[0].stdin).toBe(`${admin}\0${password}`);
+    expect(journal.at(-1)).toEqual({ exitCode, stdout: "", stderr: "" });
+  },
+);
+
+it("hides secret store exceptions before journaling or opening SSH", async ({
+  expect,
+}) => {
+  const { transport, calls } = fakeTransport();
+  const { ssh } = createSshModel(transport, testRegistry(), {
+    resolve: async () => {
+      throw new Error("provider failed with fake-secret-value");
+    },
+    verify: async () => undefined,
+  });
+  const journal: unknown[] = [];
+  await expect(
+    modelRoutes(ssh).object.pipeExec(fakeContext("athena", journal), {
+      spec: { profile: "athena" },
+      localPrefix: { secretRef: "podman/example" },
+      command: ["cat"],
+    }),
+  ).rejects.toThrow("Unable to resolve SSH stdin secret (podman/example)");
+  expect(JSON.stringify(journal)).not.toContain("fake-secret-value");
+  expect(calls).toEqual([]);
 });
 
 it("hides secret-bearing transport exceptions from the journal", async ({
