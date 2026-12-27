@@ -17,8 +17,8 @@ export const storageboxCredentials: FileResource = {
 password={{secret:password}}
 `,
     secretReferences: {
-      user: "hetzner.storagebox.user",
-      password: "hetzner.storagebox.password",
+      user: "hetzner/storagebox/user",
+      password: "hetzner/storagebox/password",
     },
   },
 };

@@ -5,7 +5,7 @@ export const oidcApp: ZitadelOidcAppResource = {
   key: "grafana.oidc-app",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    secretRef: "zitadel.admin-service-key",
+    secretRef: "zitadel/admin-service-key",
     project: "Grafana",
     name: "grafana",
     appType: "web",

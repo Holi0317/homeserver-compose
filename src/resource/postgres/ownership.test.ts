@@ -239,7 +239,7 @@ describe("PostgresRole ownership", () => {
     const { claim } = await role.applyManaged(ctx, {
       owner,
       expectedVersion: null,
-      input: { spec: { ...roleSpec, secretRef: "app.role-password" } },
+      input: { spec: { ...roleSpec, secretRef: "app/role-password" } },
     });
     expect(claim).toMatchObject({ binding: "owned", phase: "reconciled" });
     expect(calls[1].localPrefix.text).toMatch(

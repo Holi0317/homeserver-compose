@@ -5,7 +5,7 @@ export const project: ZitadelProjectResource = {
   key: "jellyfin.project",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    secretRef: "zitadel.admin-service-key",
+    secretRef: "zitadel/admin-service-key",
     name: "Jellyfin",
     roleAssertion: true,
     roleCheck: true,

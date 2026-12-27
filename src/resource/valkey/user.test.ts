@@ -42,7 +42,7 @@ const routes = modelRoutes(valkeyUser).object;
 const owner = "CacheWorkflow";
 const spec: ValkeyUserSpec = {
   userName: "cache-user",
-  adminSecretRef: "acl.admin",
+  adminSecretRef: "acl/admin",
 };
 const managedInput = { owner, expectedVersion: null, input: { spec } };
 
@@ -344,7 +344,7 @@ it("compares and rotates passwords without returning plaintext or verifiers from
   });
   await routes.applyManaged(ctx, {
     ...managedInput,
-    input: { spec: { ...spec, secretRef: "acl.consumer" } },
+    input: { spec: { ...spec, secretRef: "acl/consumer" } },
   });
   expect(remote.saved).toBe(true);
   expect(await routes.status(ctx)).toMatchObject({

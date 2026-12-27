@@ -15,7 +15,7 @@ export const container: SystemdUnitResource = {
     state: "running",
     preventDestroy: true,
     secretReferences: {
-      adminPassword: "valkey.admin-password",
+      adminPassword: "valkey/admin-password",
     },
     content: `[Unit]
 Description=Shared Valkey cache

@@ -19,7 +19,7 @@ export const api: SystemdUnitResource = {
     state: "running",
     preventDestroy: true,
     secretReferences: {
-      postgresPassword: "postgres.zitadel.password",
+      postgresPassword: "postgres/zitadel/password",
     },
     content: `[Unit]
 Description=Zitadel identity API

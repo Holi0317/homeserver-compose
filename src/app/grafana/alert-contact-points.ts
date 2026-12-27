@@ -12,8 +12,8 @@ export const alertContactPoints: FileResource = {
     group: "65534",
     mode: "0600",
     secretReferences: {
-      telegramBotToken: "telegram.bot-token",
-      telegramChatId: "telegram.chat-id",
+      telegramBotToken: "telegram/bot-token",
+      telegramChatId: "telegram/chat-id",
     },
     content: `apiVersion: 1
 

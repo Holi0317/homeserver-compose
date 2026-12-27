@@ -15,7 +15,7 @@ export const adminPasswordSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    secretRef: "grafana.admin-password",
+    secretRef: "grafana/admin-password",
   },
 };
 
@@ -24,6 +24,6 @@ export const dbPasswordSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    secretRef: "grafana.db-password",
+    secretRef: "grafana/db-password",
   },
 };

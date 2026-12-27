@@ -26,7 +26,7 @@ const grant = modelRoutes(zitadelGrant).object;
 const oidc = modelRoutes(zitadelOidcApp).object;
 const target = {
   apiUrl: "https://auth.example.net",
-  secretRef: "zitadel.machine-key",
+  secretRef: "zitadel/machine-key",
 };
 const owner = "AppExample/production";
 const projectSpec = { ...target, name: "Example" };
@@ -158,7 +158,7 @@ it("pins the credential-default organization and only binds the project it creat
     ...projectSpec,
     apiUrl: "https://AUTH.EXAMPLE.NET:443/",
     orgId: org,
-    secretRef: "rotated.machine-key",
+    secretRef: "rotated/machine-key",
   };
   await expect(
     project.applyManaged(api.ctx, request(sameTarget, version)),

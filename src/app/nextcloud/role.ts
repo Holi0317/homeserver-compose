@@ -13,6 +13,6 @@ export const role: PostgresRoleResource = {
     roleName: "nextcloud",
     login: true,
     inherit: false,
-    secretRef: "postgres.nextcloud.password",
+    secretRef: "postgres/nextcloud/password",
   },
 };

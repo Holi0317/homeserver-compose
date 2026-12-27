@@ -9,7 +9,7 @@ export const adminGrant: ZitadelGrantResource = {
   key: "jellyfin.grant.admin",
   spec: {
     apiUrl: "https://auth.holi0317.net",
-    secretRef: "zitadel.admin-service-key",
+    secretRef: "zitadel/admin-service-key",
     user: "hollis.wu",
     project: "Jellyfin",
     roleKeys: ["admin", "access"],

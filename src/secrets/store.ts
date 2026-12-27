@@ -5,7 +5,7 @@ import { onePassword } from "./onepassword.ts";
 /** A logical name, independent of the provider's vault, path or field. */
 export const SecretRefSchema = z
   .string()
-  .regex(/^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*$/);
+  .regex(/^[a-z0-9]+(?:[-/][a-z0-9]+)*$/);
 export type SecretRef = z.infer<typeof SecretRefSchema>;
 
 /** Worker-local operations. Call only inside the consuming activity. */

@@ -13,6 +13,6 @@ export const role: PostgresRoleResource = {
     roleName: "postgres",
     login: true,
     superuser: true,
-    secretRef: "postgres.superuser",
+    secretRef: "postgres/superuser",
   },
 };

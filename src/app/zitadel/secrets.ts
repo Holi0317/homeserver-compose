@@ -14,7 +14,7 @@ export const masterKeySecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    secretRef: "zitadel.master-key",
+    secretRef: "zitadel/master-key",
   },
 };
 
@@ -23,6 +23,6 @@ export const adminPasswordSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    secretRef: "zitadel.admin-password",
+    secretRef: "zitadel/admin-password",
   },
 };

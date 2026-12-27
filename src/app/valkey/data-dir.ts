@@ -15,7 +15,7 @@ export const dataDir: SystemdUnitResource = {
     state: "running",
     preventDestroy: true,
     secretReferences: {
-      adminPassword: "valkey.admin-password",
+      adminPassword: "valkey/admin-password",
     },
     content: `[Unit]
 Description=Prepare Valkey persistent data directory

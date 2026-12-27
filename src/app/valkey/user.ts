@@ -11,7 +11,7 @@ export const user: ValkeyUserResource = {
   spec: {
     ssh: "athena",
     userName: "default",
-    secretRef: "valkey.admin-password",
-    adminSecretRef: "valkey.admin-password",
+    secretRef: "valkey/admin-password",
+    adminSecretRef: "valkey/admin-password",
   },
 };

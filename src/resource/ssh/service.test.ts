@@ -289,7 +289,7 @@ it("pipes a logical secret without journaling echoed bytes", async ({
     fakeContext("athena", journal),
     {
       spec: { profile: "athena" },
-      localPrefix: { secretRef: "podman.example", stripNewlines: true },
+      localPrefix: { secretRef: "podman/example", stripNewlines: true },
       command: ["podman", "secret", "create", "-"],
     },
   );
@@ -316,7 +316,7 @@ it("hides secret-bearing transport exceptions from the journal", async ({
       spec: { profile: "athena" },
       localPrefix: {
         text: "{{secret:password}}",
-        secretReferences: { password: "valkey.admin-password" },
+        secretReferences: { password: "valkey/admin-password" },
       },
       command: ["valkey-cli", "ping"],
     }),
@@ -343,7 +343,7 @@ it("renders a file inside SSH without journaling its failed write", async ({
       spec: { profile: "athena" },
       path: "/etc/example.conf",
       content: "password={{secret:password}}\n",
-      secretReferences: { password: "storage.password" },
+      secretReferences: { password: "storage/password" },
     }),
   ).rejects.toThrow("Secret-bearing SSH file write failed");
   expect(writes).toEqual(["password=fake-secret-value\n"]);

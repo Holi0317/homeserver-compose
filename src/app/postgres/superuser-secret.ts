@@ -12,6 +12,6 @@ export const superuserSecret: PodmanSecretResource = {
   spec: {
     ssh: "athena",
     preventDestroy: true,
-    secretRef: "postgres.superuser",
+    secretRef: "postgres/superuser",
   },
 };

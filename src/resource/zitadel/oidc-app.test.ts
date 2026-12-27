@@ -10,7 +10,7 @@ import {
 function basicSpec() {
   return ZitadelOidcAppSpecSchema.parse({
     apiUrl: "https://auth.example.net",
-    secretRef: "zitadel.admin-service-key",
+    secretRef: "zitadel/admin-service-key",
     project: "Example",
     name: "example",
     appType: "web",

@@ -9,6 +9,6 @@ export const dbSecret: PodmanSecretResource = {
   key: "nextcloud-db",
   spec: {
     ssh: "athena",
-    secretRef: "postgres.nextcloud.password",
+    secretRef: "postgres/nextcloud/password",
   },
 };

@@ -81,8 +81,11 @@ Stack and decisions (POC = `lab-vwd.1`):
   remote operations of the `Ssh` model run inside its own `ctx.run`, so every
   remote command is a durable, attributed invocation (`Ssh/<profile>/exec`).
 - **Secrets**: resource `secretRef` fields and template maps use logical names
-  such as `valkey.admin-password`. The worker's 1Password adapter resolves them
-  from the `password` field of the matching item in the `homelab` vault.
+  such as `valkey/admin-password`: slash-separated nonempty segments of
+  lowercase ASCII letters and digits, with single hyphens between alphanumeric
+  groups. The 1Password adapter joins segments with dots and reads the
+  `password` field in the `homelab` vault. `jellyfin/oidc-client-secret` maps
+  to its existing legacy item title.
   Resolve inside the consuming activity; never return plaintext from `ctx.run`.
   `src/template/` renders placeholders using bindings and a resolver supplied
   by the caller; `src/secrets/` owns logical references and provider access.
