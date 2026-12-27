@@ -34,6 +34,20 @@ const RUNNER = RUNNER_SOURCE_PATH;
 const RUNNER_INVOCATION = `python3 '${RUNNER}'`;
 const DIGEST_CHECK = `sha256sum -- '${RUNNER}'`;
 
+// Public fixture, never for deployment. ssh2 1.17's Ed25519 generator
+// can strip leading zero bytes from the public key and emit an invalid key.
+const TEST_HOST_KEY = readFileSync(
+  new URL("./transport.test-host-key", import.meta.url),
+);
+const parsedHostKey = utils.parseKey(TEST_HOST_KEY);
+if (parsedHostKey instanceof Error || Array.isArray(parsedHostKey)) {
+  throw new Error("invalid SSH host key fixture", { cause: parsedHostKey });
+}
+const TEST_HOST_KEY_FINGERPRINT = `SHA256:${createHash("sha256")
+  .update(parsedHostKey.getPublicSSH())
+  .digest("base64")
+  .replace(/=+$/, "")}`;
+
 /**
  * The subset of the ssh2 server-side SFTP stream that the fake server
  * responds to. SFTPv3 status codes used below: 0 is OK, 4 is FAILURE.
@@ -125,17 +139,9 @@ async function commandServer(
 }> {
   const { recordOnly = false, respond } = options;
   const staged = new Map<string, Buffer>();
-  const hostKey = utils.generateKeyPairSync("ed25519").private;
-  const parsed = utils.parseKey(hostKey);
-  if (parsed instanceof Error || Array.isArray(parsed))
-    throw new Error("invalid test key");
-  const fingerprint = createHash("sha256")
-    .update(parsed.getPublicSSH())
-    .digest("base64")
-    .replace(/=+$/, "");
   const execs: RecordedExec[] = [];
   const clients = new Set<Connection>();
-  const server = new SshServer({ hostKeys: [hostKey] }, (client) => {
+  const server = new SshServer({ hostKeys: [TEST_HOST_KEY] }, (client) => {
     clients.add(client);
     client.on("close", () => clients.delete(client));
     client.on("error", () => {});
@@ -267,7 +273,7 @@ async function commandServer(
   return {
     profile: {
       ...profileFor(address.port, 1),
-      hostKeyFingerprint: `SHA256:${fingerprint}`,
+      hostKeyFingerprint: TEST_HOST_KEY_FINGERPRINT,
       runnerPath: RUNNER,
     },
     execs,
