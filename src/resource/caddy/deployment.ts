@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import { posix } from "node:path";
 import { TerminalError, type ObjectContext } from "@restatedev/restate-sdk";
 import type * as z from "zod";
+import { digestFromShaOutput, sha256 } from "../../checksum.ts";
 import type { ModelContext } from "../../runtime/model.ts";
 import { file, identifyFile, removeFile } from "../file/service.ts";
 import { sshProfileRegistry } from "../ssh/profiles.ts";
@@ -74,11 +74,8 @@ export async function inspectConfig(
     ctx,
     base,
   )({ command: ["sha256sum", "--", path] });
-  const digest = result.stdout.trim().split(/\s+/, 1)[0];
-  if (
-    !/^[a-f0-9]{64}$/.test(digest) ||
-    (await identifyFile(ctx, path, base)) !== identity
-  ) {
+  const digest = digestFromShaOutput(result.stdout);
+  if (digest === null || (await identifyFile(ctx, path, base)) !== identity) {
     throw new TerminalError(
       "Could not verify the Caddy configuration file identity",
     );
@@ -124,7 +121,7 @@ export function renderCandidate(
   inventory: Inventory,
 ): Candidate {
   const json = renderInventory(inventory, base.dynamicDns);
-  return { json, digest: createHash("sha256").update(json).digest("hex") };
+  return { json, digest: sha256(json) };
 }
 
 export async function withCandidate<T>(

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { it, vi } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
+import { sha256 } from "../../checksum.ts";
 import { file } from "../file/service.ts";
 import { modelRoutes } from "../../runtime/model.ts";
 import {
@@ -97,9 +97,7 @@ function fakeContext(
             observed: {
               identity: host.listIdentity,
               digest:
-                host.listContent === null
-                  ? null
-                  : createHash("sha256").update(host.listContent).digest("hex"),
+                host.listContent === null ? null : sha256(host.listContent),
             },
           }),
         };

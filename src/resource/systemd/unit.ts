@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import { sha256 } from "../../checksum.ts";
 import {
   defineModel,
   modelErrorMessage,
@@ -592,10 +592,7 @@ export const systemdUnit = defineModel({
     const { content, fingerprint: _fingerprint, ...safeSpec } = spec;
     return {
       ...safeSpec,
-      contentDigest:
-        content === undefined
-          ? null
-          : createHash("sha256").update(content).digest("hex"),
+      contentDigest: content === undefined ? null : sha256(content),
     };
   },
   snapshotError: (error, spec) => modelErrorMessage(error, [spec.content]),

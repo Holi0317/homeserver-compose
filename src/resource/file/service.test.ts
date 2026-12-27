@@ -12,6 +12,7 @@ import { join, relative, resolve } from "node:path";
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { dashboardHost } from "../../app/grafana/dashboard-host.ts";
+import { sha256 } from "../../checksum.ts";
 import { modelRoutes } from "../../runtime/model.ts";
 import { file, FileSpecSchema, type FileSpec } from "./service.ts";
 
@@ -86,7 +87,7 @@ function fakeContext(
           writes.push({ content, mode: MODE, owner: OWNER, group: GROUP });
           if (options.writeError)
             throw new Error(`upload failed while sending ${content}`);
-          digest = createHash("sha256").update(content).digest("hex");
+          digest = sha256(content);
           metadata = { mode: MODE, owner: OWNER, group: GROUP };
           await options.afterWrite?.();
           return {
@@ -232,7 +233,7 @@ it("observes new source bytes only on the next invocation", async ({
     };
     expect(await routes.object.apply(ctx, { spec })).toMatchObject({
       changed: true,
-      digest: createHash("sha256").update(original).digest("hex"),
+      digest: sha256(original),
     });
     const applied = await routes.object.status(ctx);
     expect(applied?.observation?.converged).toBe(true);
@@ -243,7 +244,7 @@ it("observes new source bytes only on the next invocation", async ({
     const refreshed = await routes.object.status(ctx);
     expect(refreshed?.desired.specDigest).not.toBe(applied?.desired.specDigest);
     expect(refreshed?.desired.spec).toMatchObject({
-      contentDigest: createHash("sha256").update("updated\n").digest("hex"),
+      contentDigest: sha256("updated\n"),
     });
 
     await writeFile(path, Buffer.from([0xff]));
@@ -273,7 +274,7 @@ it("file refresh records observation without mutating the remote file", async ({
   expect,
 }) => {
   const content = "managed content\n";
-  const digest = createHash("sha256").update(content).digest("hex");
+  const digest = sha256(content);
   const { ctx, writes, remoteReads } = fakeContext({
     digest,
     metadata: { mode: "644", owner: "0", group: "0" },
@@ -322,7 +323,7 @@ it("file apply corrects metadata drift even when content matches", async ({
   expect,
 }) => {
   const content = "managed content\n";
-  const digest = createHash("sha256").update(content).digest("hex");
+  const digest = sha256(content);
   const { ctx, writes } = fakeContext({
     digest,
     metadata: { mode: "600", owner: "0", group: "0" },
@@ -354,7 +355,7 @@ it("a parent cannot overwrite a file that appeared after observing absence", asy
   expect,
 }) => {
   const { ctx, writes } = fakeContext({
-    digest: createHash("sha256").update("a successor").digest("hex"),
+    digest: sha256("a successor"),
     metadata: { mode: "644", owner: "0", group: "0" },
   });
   await expect(
@@ -402,7 +403,7 @@ it("keeps existing files unowned and keeps claims on replacement or removal fail
   const owner = "WorkflowOne";
   const input = { spec: managedSpec };
   const existing = fakeContext({
-    digest: createHash("sha256").update(managedSpec.content).digest("hex"),
+    digest: sha256(managedSpec.content),
     metadata: { mode: "644", owner: "0", group: "0" },
   });
   const old = await routes.object.applyManaged(existing.ctx, {

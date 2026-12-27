@@ -1,8 +1,8 @@
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { userInfo } from "node:os";
 import type { ObjectContext } from "@restatedev/restate-sdk";
 import { afterEach, beforeEach, it, vi } from "vitest";
+import { sha256 } from "../../checksum.ts";
 import { modelRoutes } from "../../runtime/model.ts";
 import { resolveSecretTemplate } from "../../template/render.ts";
 import {
@@ -48,10 +48,8 @@ const managedInput = { owner, expectedVersion: null, input: { spec } };
 
 const adminPassword = "test-only admin password";
 const userPassword = "test-only password with a quote ' and newline\n";
-const userHash = createHash("sha256").update(userPassword).digest("hex");
-const storedHash = createHash("sha256")
-  .update("other credential")
-  .digest("hex");
+const userHash = sha256(userPassword);
+const storedHash = sha256("other credential");
 
 const fakePodman = `import os
 import subprocess

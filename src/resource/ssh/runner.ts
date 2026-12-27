@@ -1,8 +1,9 @@
-import { createHash, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import * as z from "zod";
+import { sha256 } from "../../checksum.ts";
 import type { RemoteCommand, ShellSpec, SshProfile } from "./transport.ts";
 
 /**
@@ -76,9 +77,7 @@ export function runnerBytes(): Buffer {
 
 /** sha256 of the runner bytes, hex encoded. */
 export function runnerSha256(): string {
-  cachedRunnerSha256 ??= createHash("sha256")
-    .update(runnerBytes())
-    .digest("hex");
+  cachedRunnerSha256 ??= sha256(runnerBytes());
   return cachedRunnerSha256;
 }
 
@@ -152,12 +151,6 @@ export function runnerInstallCommands(
     `${sudoPrefix(profile)}install -m 0755 ${ownership.join(" ")}${ownership.length > 0 ? " " : ""}-- ${shlexQuote(staging)} ${shlexQuote(path)}`,
     `rm -f -- ${shlexQuote(staging)}`,
   ];
-}
-
-/** First whitespace-separated token of a `sha256sum` line. */
-export function digestFromShaOutput(stdout: string): string | null {
-  const token = stdout.trim().split(/\s+/)[0];
-  return /^[0-9a-f]{64}$/.test(token ?? "") ? token : null;
 }
 
 /** A runner request with the nonce that identifies its result trailer. */

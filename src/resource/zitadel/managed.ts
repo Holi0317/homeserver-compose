@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import { sha256 } from "../../checksum.ts";
 import type { ModelContext } from "../../runtime/model.ts";
 import {
   findProjectByName,
@@ -55,9 +55,7 @@ export function zitadelTarget(
 ): string {
   const url = apiEndpoint(spec.apiUrl);
   // A selector may contain a user's login; do not expose it in public claim metadata.
-  const scope = createHash("sha256")
-    .update(JSON.stringify([url.pathname, spec.orgId, selector]))
-    .digest("hex");
+  const scope = sha256(JSON.stringify([url.pathname, spec.orgId, selector]));
   return `${url.origin}#${scope}`;
 }
 

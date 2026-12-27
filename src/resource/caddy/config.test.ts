@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import type * as restate from "@restatedev/restate-sdk";
 import { it } from "vitest";
+import { sha256 } from "../../checksum.ts";
 import { modelRoutes } from "../../runtime/model.ts";
 import { file } from "../file/service.ts";
 import { systemdUnit } from "../systemd/unit.ts";
@@ -37,8 +37,6 @@ function fakeContext() {
   let running = false;
   const advertised = new Set<string>();
   const bindings = new Map<string, Map<string, string>>();
-  const digest = (content: string) =>
-    createHash("sha256").update(content).digest("hex");
   const ctx = {
     key: INGRESS_KEY,
     rand: { uuidv4: () => one },
@@ -92,7 +90,7 @@ function fakeContext() {
               outcome: found ? "removed" : "alreadyAbsent",
             });
           } else if (args[0] === "sha256sum") {
-            stdout = digest(files.get(args.at(-1)!)!.content);
+            stdout = sha256(files.get(args.at(-1)!)!.content);
           } else if (args[0] === "cp" || args[0] === "mv") {
             const old = args.at(-2)!;
             const artifact = files.get(old)!;

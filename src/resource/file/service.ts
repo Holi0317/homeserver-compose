@@ -1,8 +1,8 @@
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import { sha256 } from "../../checksum.ts";
 import {
   defineModel,
   modelErrorMessage,
@@ -162,10 +162,6 @@ export interface FileApplyResult {
 export interface FileResource {
   key: string;
   spec: FileSpec;
-}
-
-function sha256(content: string): string {
-  return createHash("sha256").update(content).digest("hex");
 }
 
 async function desiredDigest(

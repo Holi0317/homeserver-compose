@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import * as z from "zod";
 import {
   Client,
@@ -6,9 +5,9 @@ import {
   type ConnectConfig,
   type SFTPWrapper,
 } from "ssh2";
+import { digestFromShaOutput, sha256 } from "../../checksum.ts";
 import {
   buildRunnerRequest,
-  digestFromShaOutput,
   parseRunnerTrailer,
   RUNNER_VERSION,
   runnerBytes,
@@ -166,7 +165,7 @@ function poolKey(profile: SshProfile): string {
 }
 
 function hostFingerprint(key: Buffer): string {
-  const digest = createHash("sha256").update(key).digest("base64");
+  const digest = sha256(key, "base64");
   return `SHA256:${digest.replace(/=+$/, "")}`;
 }
 

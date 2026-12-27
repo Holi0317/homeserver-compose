@@ -1,7 +1,7 @@
-import { createHash } from "node:crypto";
 import * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import { sha256 } from "../checksum.ts";
 import {
   createModelOwnership,
   ManagedApplyInput,
@@ -569,8 +569,7 @@ export function defineModel<
       await ownership.standalone(ctx, await resolve(ctx, spec)));
   const now = async (ctx: restate.ObjectContext) =>
     new Date(await ctx.date.now()).toISOString();
-  const specDigest = (spec: PreparedSpec) =>
-    createHash("sha256").update(JSON.stringify(spec)).digest("hex");
+  const specDigest = (spec: PreparedSpec) => sha256(JSON.stringify(spec));
   const recordDesired = async (
     ctx: restate.ObjectContext,
     spec: PreparedSpec,

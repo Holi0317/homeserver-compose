@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
+import { digestFromShaOutput } from "../../checksum.ts";
 import {
   buildRunnerRequest,
-  digestFromShaOutput,
   parseRunnerTrailer,
   RUNNER_VERSION,
   runnerBytes,

@@ -1,6 +1,6 @@
-import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
+import { sha256 } from "../../checksum.ts";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import {
   FileIdentitySchema,
@@ -267,9 +267,7 @@ export const aptRepository = defineModel({
         observed: {
           codename,
           present: list.observed.identity !== null,
-          contentMatch:
-            list.observed.digest ===
-            createHash("sha256").update(desired).digest("hex"),
+          contentMatch: list.observed.digest === sha256(desired),
           listIdentity: list.observed.identity,
           keyringPresent,
         },
@@ -326,7 +324,7 @@ export const aptRepository = defineModel({
         changed,
         aptUpdated: changed,
         codename,
-        digest: createHash("sha256").update(desired).digest("hex"),
+        digest: sha256(desired),
         listIdentity: outcome.identity,
         listCreated: outcome.created,
         listPreviousIdentity: expectedIdentity,
