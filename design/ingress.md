@@ -266,7 +266,18 @@ a later container restart could load the failed candidate from disk.
 
 ## Caddy configuration ownership
 
-The planned route inventory represents logical application exposure rather than
+App workflows own individual `CaddySite` declarations. `AppCaddy` owns the
+base and its shared reconciler writes Caddy's aggregate config and Serve unit.
+Retiring one site does not retire those shared artifacts.
+
+On an existing installation, apply `AppCaddy` once with
+`{"restartContainer":false,"migrateExistingSites":true}`. It refuses migration
+unless the candidate matches the active configuration and its advertisements.
+Then run `AppHttpbin` separately to claim its legacy site, and run the other
+site-owning apps to claim theirs. Machine does not run Httpbin. Omit the
+migration flag on subsequent runs and on fresh installations.
+
+The route inventory represents logical application exposure rather than
 container labels:
 
 ```yaml

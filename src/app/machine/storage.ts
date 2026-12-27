@@ -1,5 +1,5 @@
-import * as restate from "@restatedev/restate-sdk";
 import { aptPackages } from "../../resource/apt/packages.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { managedFile } from "../file.ts";
 import { unit } from "../unit.ts";
 import { mediaMount } from "./mounts.ts";
@@ -21,24 +21,19 @@ export interface RunSummary {
  * (swamp allowRecreate: false parity), so a converged run never touches the
  * live CIFS session.
  */
-export const machineStorage = restate.workflow({
+export const machineStorage = defineWorkflow({
   name: "MachineStorage",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      const pkgs = await ctx
-        .objectClient(aptPackages, storagePackages.key)
-        .apply({ spec: storagePackages.spec });
-      const credentials = await managedFile(ctx, storageboxCredentials).apply();
-      const mount = await unit(ctx, mediaMount).apply({});
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    const pkgs = await scope.apply(aptPackages, storagePackages.key, {
+      spec: storagePackages.spec,
+    });
+    const credentials = await managedFile(scope, storageboxCredentials);
+    const mount = await unit(scope, mediaMount);
 
-      return {
-        packagesInstalled: pkgs.installed,
-        credentialsChanged: credentials.changed,
-        mediaMountChanged: mount.changed,
-      };
-    },
+    return {
+      packagesInstalled: pkgs.installed,
+      credentialsChanged: credentials.changed,
+      mediaMountChanged: mount.changed,
+    };
   },
 });

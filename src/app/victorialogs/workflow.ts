@@ -1,4 +1,4 @@
-import * as restate from "@restatedev/restate-sdk";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { managedFile } from "../file.ts";
 import { unit } from "../unit.ts";
 import { configDir } from "./config-dir.ts";
@@ -23,24 +23,19 @@ export interface RunSummary {
  * containers' systemd Requires tie them to it. Quadlets apply without a
  * forced restart, matching the swamp apply's allowRecreate: false.
  */
-export const appVictoriaLogs = restate.workflow({
+export const appVictoriaLogs = defineWorkflow({
   name: "AppVictoriaLogs",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      await unit(ctx, dataDir).apply({});
-      await unit(ctx, configDir).apply({});
-      const appliedVectorConfig = await managedFile(ctx, vectorConfig).apply();
-      const appliedContainer = await unit(ctx, container).apply({});
-      const appliedLogShipper = await unit(ctx, logShipper).apply({});
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    await unit(scope, dataDir);
+    await unit(scope, configDir);
+    const appliedVectorConfig = await managedFile(scope, vectorConfig);
+    const appliedContainer = await unit(scope, container);
+    const appliedLogShipper = await unit(scope, logShipper);
 
-      return {
-        vectorConfigDigest: appliedVectorConfig.digest,
-        containerChanged: appliedContainer.changed,
-        logShipperChanged: appliedLogShipper.changed,
-      };
-    },
+    return {
+      vectorConfigDigest: appliedVectorConfig.digest,
+      containerChanged: appliedContainer.changed,
+      logShipperChanged: appliedLogShipper.changed,
+    };
   },
 });

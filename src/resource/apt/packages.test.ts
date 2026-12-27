@@ -6,26 +6,30 @@ import { aptPackages, type AptPackagesSpec } from "./packages.ts";
 interface ScriptCall {
   script: string;
   env?: Record<string, string>;
+  expectedHostKeyFingerprint?: string;
 }
 
 function fakeContext(...outputs: string[][]) {
   const scripts: ScriptCall[] = [];
+  const state = new Map<string, unknown>();
   const ctx = {
     key: "athena",
     date: { now: async () => Date.UTC(2026, 11, 21) },
     run: (_name: string, fn: () => unknown) => fn(),
-    get: async () => null,
-    set: () => undefined,
-    clear: () => undefined,
+    get: async (name: string) => state.get(name) ?? null,
+    set: (name: string, value: unknown) => state.set(name, value),
+    clear: (name: string) => state.delete(name),
     objectClient() {
       return {
         exec: async (input: {
           command: { script: string };
           shell?: { env?: Record<string, string> };
+          expectedHostKeyFingerprint?: string;
         }) => {
           scripts.push({
             script: input.command.script,
             env: input.shell?.env,
+            expectedHostKeyFingerprint: input.expectedHostKeyFingerprint,
           });
           const output = outputs[scripts.length - 1];
           if (!output) throw new Error("Unexpected package command");
@@ -104,4 +108,40 @@ it("apply is a no-op when every package is installed", async ({ expect }) => {
   expect(scripts.every((call) => call.script.includes("dpkg-query"))).toBe(
     true,
   );
+});
+
+it("a managed package set can only be forgotten and retirement does not contact SSH", async ({
+  expect,
+}) => {
+  const { ctx, scripts } = fakeContext([], []);
+  const owner = "MachineBootstrap";
+  const applied = await routes.object.applyManaged(ctx, {
+    owner,
+    expectedVersion: null,
+    input: { spec },
+  });
+  const { target, version } = applied.claim;
+  const request = { owner, target, version };
+  expect(applied).toMatchObject({
+    result: { changed: false, installed: [] },
+    converged: true,
+    claim: { owner, binding: "external", phase: "reconciled" },
+  });
+  await expect(routes.object.apply(ctx, { spec })).rejects.toThrow(/claimed/);
+  await expect(
+    routes.object.destroyManaged(ctx, request),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+  });
+  await expect(routes.object.forgetManaged(ctx, request)).resolves.toEqual({
+    ...request,
+    action: "forget",
+    outcome: "forgotten",
+  });
+  expect(await routes.object.status(ctx)).toBeNull();
+  expect(await routes.object.ownershipStatus(ctx)).toBeNull();
+  expect(scripts).toHaveLength(2);
+  expect(
+    scripts.map((call) => `ssh:${call.expectedHostKeyFingerprint}`),
+  ).toEqual([target, target]);
 });

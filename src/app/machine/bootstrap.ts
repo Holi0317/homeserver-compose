@@ -1,6 +1,6 @@
-import * as restate from "@restatedev/restate-sdk";
 import { aptPackages } from "../../resource/apt/packages.ts";
 import { aptRepository } from "../../resource/apt/repository.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { managedFile } from "../file.ts";
 import { unit } from "../unit.ts";
 import {
@@ -45,59 +45,54 @@ export interface RunSummary {
  * terminfo entry. Steps run in the swamp dependency order. Journald is
  * restarted and terminfo is recompiled on every run.
  */
-export const machineBootstrap = restate.workflow({
+export const machineBootstrap = defineWorkflow({
   name: "MachineBootstrap",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      const repository = await ctx
-        .objectClient(aptRepository, tailscaleRepo.key)
-        .apply({ spec: tailscaleRepo.spec });
-      const pkgs = await ctx
-        .objectClient(aptPackages, bootstrapPackages.key)
-        .apply({ spec: bootstrapPackages.spec });
-      const mount = await unit(ctx, persistentMount).apply({});
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    const repository = await scope.apply(aptRepository, tailscaleRepo.key, {
+      spec: tailscaleRepo.spec,
+    });
+    const pkgs = await scope.apply(aptPackages, bootstrapPackages.key, {
+      spec: bootstrapPackages.spec,
+    });
+    const mount = await unit(scope, persistentMount);
 
-      const configFilesChanged: string[] = [];
-      const unitsChanged: string[] = [];
-      const configSteps = [
-        [coredumpConfDir, coredumpLimit] as const,
-        [journaldConfDir, journaldSize] as const,
-        [podmanConfDir, podmanJournaldLogging] as const,
-        [podmanRegistriesDir, podmanRegistries] as const,
-      ];
-      for (const [dir, file] of configSteps) {
-        const appliedDir = await unit(ctx, dir).apply({});
-        if (appliedDir.changed) unitsChanged.push(dir.key);
-        const appliedFile = await managedFile(ctx, file).apply();
-        if (appliedFile.changed) configFilesChanged.push(file.key);
-      }
-      const appliedAutoclean = await managedFile(ctx, aptAutoclean).apply();
-      if (appliedAutoclean.changed) {
-        configFilesChanged.push(aptAutoclean.key);
-      }
+    const configFilesChanged: string[] = [];
+    const unitsChanged: string[] = [];
+    const configSteps = [
+      [coredumpConfDir, coredumpLimit] as const,
+      [journaldConfDir, journaldSize] as const,
+      [podmanConfDir, podmanJournaldLogging] as const,
+      [podmanRegistriesDir, podmanRegistries] as const,
+    ];
+    for (const [dir, file] of configSteps) {
+      const appliedDir = await unit(scope, dir);
+      if (appliedDir.changed) unitsChanged.push(dir.key);
+      const appliedFile = await managedFile(scope, file);
+      if (appliedFile.changed) configFilesChanged.push(file.key);
+    }
+    const appliedAutoclean = await managedFile(scope, aptAutoclean);
+    if (appliedAutoclean.changed) {
+      configFilesChanged.push(aptAutoclean.key);
+    }
 
-      const pruneService = await unit(ctx, podmanPruneService).apply({});
-      const pruneTimer = await unit(ctx, podmanPruneTimer).apply({});
-      if (pruneService.changed) unitsChanged.push(podmanPruneService.key);
-      if (pruneTimer.changed) unitsChanged.push(podmanPruneTimer.key);
+    const pruneService = await unit(scope, podmanPruneService);
+    const pruneTimer = await unit(scope, podmanPruneTimer);
+    if (pruneService.changed) unitsChanged.push(podmanPruneService.key);
+    if (pruneTimer.changed) unitsChanged.push(podmanPruneTimer.key);
 
-      const journald = await unit(ctx, journaldUnit).apply({
-        action: "restart",
-        force: true,
-      });
-      await installGhosttyTerminfo(ctx);
+    const journald = await unit(scope, journaldUnit, {
+      action: "restart",
+      force: true,
+    });
+    await installGhosttyTerminfo(scope);
 
-      return {
-        repositoryChanged: repository.changed,
-        packagesInstalled: pkgs.installed,
-        persistentMountChanged: mount.changed,
-        configFilesChanged,
-        unitsChanged,
-        journaldRestarted: journald.action === "restart",
-      };
-    },
+    return {
+      repositoryChanged: repository.changed,
+      packagesInstalled: pkgs.installed,
+      persistentMountChanged: mount.changed,
+      configFilesChanged,
+      unitsChanged,
+      journaldRestarted: journald.action === "restart",
+    };
   },
 });

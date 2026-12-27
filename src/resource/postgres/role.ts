@@ -4,11 +4,17 @@ import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import { SecretRefSchema, withSecret } from "../../secrets/store.ts";
 import {
   execPsql,
-  parsePgBoolean,
-  parsePipeRow,
   pgIdent,
   pgLiteral,
+  postgresCatalogQuery,
+  PostgresCatalogSchema,
+  PostgresIdentity,
+  PostgresOid,
+  postgresTarget,
   PostgresTargetSpecSchema,
+  readPostgresCatalog,
+  type ResolvedPostgresTarget,
+  resolvePostgresTarget,
   scramSha256Verifier,
 } from "./_lib.ts";
 
@@ -38,6 +44,8 @@ export const PostgresRoleSpecSchema = z.strictObject({
 
 export type PostgresRoleSpec = z.input<typeof PostgresRoleSpecSchema>;
 type ResolvedPostgresRoleSpec = z.output<typeof PostgresRoleSpecSchema>;
+type PreparedPostgresRoleSpec = ResolvedPostgresRoleSpec &
+  ResolvedPostgresTarget;
 
 export interface PostgresRoleObserved {
   exists: boolean;
@@ -50,6 +58,7 @@ export interface PostgresRoleObserved {
   replication?: boolean;
   bypassRls?: boolean;
   connectionLimit?: number;
+  identity?: PostgresIdentity;
 }
 
 export interface PostgresRoleRefreshResult {
@@ -60,6 +69,7 @@ export interface PostgresRoleRefreshResult {
 export interface PostgresRoleApplyResult {
   changed: boolean;
   roleName: string;
+  createdIdentity?: PostgresIdentity;
 }
 
 export interface PostgresRoleResource {
@@ -67,20 +77,50 @@ export interface PostgresRoleResource {
   spec: PostgresRoleSpec;
 }
 
-type RoleRow = Required<Omit<PostgresRoleObserved, "exists">>;
+const RoleCatalogSchema = PostgresCatalogSchema.extend({
+  row: z
+    .strictObject({
+      oid: PostgresOid,
+      roleName: z.string(),
+      login: z.boolean(),
+      superuser: z.boolean(),
+      createdb: z.boolean(),
+      createrole: z.boolean(),
+      inherit: z.boolean(),
+      replication: z.boolean(),
+      bypassRls: z.boolean(),
+      connectionLimit: z.int(),
+    })
+    .nullable(),
+});
+type RoleInspection = z.output<typeof RoleCatalogSchema>;
+type RoleRow = NonNullable<RoleInspection["row"]>;
+
+const RoleDestroySpec = z.strictObject({
+  ssh: z.string().min(1),
+  containerName: z.string().min(1),
+  roleName: RoleNameSchema,
+  identity: PostgresIdentity,
+});
 
 const DestroyArgsSchema = z.strictObject({
   allowDestroy: z.boolean().default(false),
 });
 
 function roleQuery(roleName: string): string {
-  return `SELECT rolname, rolcanlogin::text, rolsuper::text, rolcreatedb::text, rolcreaterole::text, rolinherit::text, rolreplication::text, rolbypassrls::text, rolconnlimit::text FROM pg_roles WHERE rolname = ${pgLiteral(roleName)};`;
+  return postgresCatalogQuery(`
+    SELECT oid::text AS oid, rolname AS "roleName", rolcanlogin AS login,
+      rolsuper AS superuser, rolcreatedb AS createdb, rolcreaterole AS createrole,
+      rolinherit AS inherit, rolreplication AS replication, rolbypassrls AS "bypassRls",
+      rolconnlimit AS "connectionLimit"
+    FROM pg_catalog.pg_roles WHERE rolname = ${pgLiteral(roleName)}
+  `);
 }
 
 async function inspectRole(
   ctx: Parameters<typeof execPsql>[0],
-  spec: ResolvedPostgresRoleSpec,
-): Promise<RoleRow | null> {
+  spec: PreparedPostgresRoleSpec,
+): Promise<RoleInspection> {
   const result = await execPsql(
     ctx,
     spec,
@@ -90,25 +130,15 @@ async function inspectRole(
       tuplesOnly: true,
     },
   );
-  const row = parsePipeRow(result.stdout);
-  if (!row || row.length !== 9) return null;
-  return {
-    roleName: row[0],
-    login: parsePgBoolean(row[1]),
-    superuser: parsePgBoolean(row[2]),
-    createdb: parsePgBoolean(row[3]),
-    createrole: parsePgBoolean(row[4]),
-    inherit: parsePgBoolean(row[5]),
-    replication: parsePgBoolean(row[6]),
-    bypassRls: parsePgBoolean(row[7]),
-    connectionLimit: Number.parseInt(row[8], 10),
-  };
+  return readPostgresCatalog(RoleCatalogSchema, result.stdout);
 }
 
 function observedRole(
   spec: ResolvedPostgresRoleSpec,
-  row: RoleRow | null,
+  inspection: RoleInspection,
 ): PostgresRoleObserved {
+  const { row } = inspection;
+  const identity = roleIdentity(inspection);
   return {
     exists: row !== null,
     roleName: spec.roleName,
@@ -124,7 +154,27 @@ function observedRole(
           bypassRls: row.bypassRls,
           connectionLimit: row.connectionLimit,
         }),
+    ...(identity ? { identity } : {}),
   };
+}
+
+function roleIdentity({
+  row,
+  systemIdentifier,
+}: RoleInspection): PostgresIdentity | undefined {
+  if (row && systemIdentifier) return { systemIdentifier, oid: row.oid };
+}
+
+function sameIdentity(
+  expected: PostgresIdentity | undefined,
+  observed: PostgresIdentity | undefined,
+): boolean {
+  return (
+    expected !== undefined &&
+    observed !== undefined &&
+    observed.systemIdentifier === expected.systemIdentifier &&
+    observed.oid === expected.oid
+  );
 }
 
 function roleMatches(
@@ -192,45 +242,101 @@ async function roleSql(
 export const postgresRole = defineModel({
   name: "PostgresRole",
   spec: PostgresRoleSpecSchema,
-  snapshotSpec: (spec) => ({ ...spec }),
+  resolveSpec: async (ctx, spec): Promise<PreparedPostgresRoleSpec> => ({
+    ...spec,
+    ...(await resolvePostgresTarget(ctx, spec.ssh)),
+  }),
+  snapshotSpec: ({
+    fingerprint: _fingerprint,
+    podmanUser: _podmanUser,
+    ...spec
+  }) => spec,
   snapshotError: (error, spec) => modelErrorMessage(error, [spec.secretRef]),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<PostgresRoleRefreshResult> => {
-      const row = await inspectRole(ctx, spec);
+      const inspection = await inspectRole(ctx, spec);
       return {
-        converged: roleMatches(spec, row),
-        observed: observedRole(spec, row),
+        converged: roleMatches(spec, inspection.row),
+        observed: observedRole(spec, inspection),
       };
     },
   },
 
   apply: {
     handler: async ({ ctx, spec }): Promise<PostgresRoleApplyResult> => {
-      const before = await inspectRole(ctx, spec);
+      const { row: before } = await inspectRole(ctx, spec);
       // A password cannot be compared without exposing it. Re-apply its
       // verifier each time so a rotated value is converged.
-      const passwordChanged = spec.secretRef !== undefined;
-      if (before === null || !roleMatches(spec, before) || passwordChanged) {
-        await execPsql(
+      const changed =
+        before === null ||
+        !roleMatches(spec, before) ||
+        spec.secretRef !== undefined;
+      let createdIdentity: PostgresIdentity | undefined;
+      if (before === null) {
+        const sql = await roleSql(ctx, spec, true);
+        // CREATE ROLE is transactional. Read its catalog OID before commit so
+        // another session cannot replace it between creation and the probe.
+        const result = await execPsql(
           ctx,
           spec,
           "postgres",
-          await roleSql(ctx, spec, before === null),
+          `BEGIN;\n${sql}\n${roleQuery(spec.roleName)}\nCOMMIT;`,
+          { tuplesOnly: true },
         );
+        createdIdentity = roleIdentity(
+          readPostgresCatalog(RoleCatalogSchema, result.stdout),
+        );
+      } else if (changed) {
+        await execPsql(ctx, spec, "postgres", await roleSql(ctx, spec, false));
       }
-      const after = await inspectRole(ctx, spec);
+      const { row: after } = await inspectRole(ctx, spec);
       if (after === null) {
         throw new Error(
           `PostgreSQL role ${spec.roleName} was not found after apply`,
         );
       }
       return {
-        changed:
-          before === null || !roleMatches(spec, before) || passwordChanged,
+        changed,
         roleName: after.roleName,
+        ...(createdIdentity === undefined ? {} : { createdIdentity }),
       };
     },
+  },
+  ownership: {
+    target: (spec) => postgresTarget(spec, spec.roleName),
+    destroySpec: RoleDestroySpec,
+    protect: ({ roleName }) => roleName === "postgres",
+    check: async ({ ctx, spec, destroySpec }) => {
+      const identity = roleIdentity(await inspectRole(ctx, spec));
+      if (!sameIdentity(destroySpec.identity, identity)) {
+        throw new TerminalError(
+          `Cannot verify the bound PostgreSQL role ${destroySpec.roleName}; check the cluster and role OID before reconciling`,
+        );
+      }
+    },
+    bind: ({ spec, applied, refreshed, previous }) => {
+      const identity =
+        previous.kind === "owned"
+          ? previous.destroySpec.identity
+          : applied.createdIdentity;
+      if (!identity || !sameIdentity(identity, refreshed.observed.identity)) {
+        return { kind: "unknown" };
+      }
+      return {
+        kind: "owned",
+        destroySpec: {
+          ssh: spec.ssh,
+          containerName: spec.containerName,
+          roleName: spec.roleName,
+          identity,
+        },
+      };
+    },
+    destroy: async ({ spec }) => ({
+      outcome: "blocked",
+      reason: `Managed removal of PostgreSQL role ${spec.roleName} requires a reviewed allowDestroy migration for this binding and version`,
+    }),
   },
 
   destroy: {
@@ -241,9 +347,15 @@ export const postgresRole = defineModel({
           `Destroying PostgreSQL role ${spec.roleName} requires allowDestroy=true`,
         );
       }
+      if (spec.roleName === "postgres") {
+        throw new TerminalError(
+          "The bootstrap postgres role cannot be destroyed",
+        );
+      }
+      const target = await resolvePostgresTarget(ctx, spec.ssh);
       await execPsql(
         ctx,
-        spec,
+        { ...spec, ...target },
         "postgres",
         `DROP ROLE IF EXISTS ${pgIdent(spec.roleName)};`,
       );

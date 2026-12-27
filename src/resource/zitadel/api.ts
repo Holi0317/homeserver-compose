@@ -1,4 +1,5 @@
 import { createPrivateKey, sign } from "node:crypto";
+import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import type { ModelContext } from "../../runtime/model.ts";
 import { SecretRefSchema, withSecret } from "../../secrets/store.ts";
@@ -242,9 +243,27 @@ export function looksLikeId(value: string): boolean {
   return /^[0-9]+$/.test(value);
 }
 
+function selectMatch(
+  result: ZitadelApiResult,
+  matches: (entry: Json) => boolean,
+  unique: boolean,
+): Json | null {
+  let match: Json | null = null;
+  for (const entry of asArray(result.body.result)) {
+    if (!matches(entry)) continue;
+    if (!unique) return entry;
+    if (match !== null) {
+      throw new TerminalError("Zitadel lookup returned multiple exact matches");
+    }
+    match = entry;
+  }
+  return match;
+}
+
 export async function findProjectByName(
   api: ZitadelApi,
   name: string,
+  unique = false,
 ): Promise<Json | null> {
   const result = await api.call({
     method: "POST",
@@ -253,9 +272,7 @@ export async function findProjectByName(
       queries: [{ nameQuery: { name, method: "TEXT_QUERY_METHOD_EQUALS" } }],
     },
   });
-  return (
-    asArray(result.body.result).find((project) => project.name === name) ?? null
-  );
+  return selectMatch(result, (project) => project.name === name, unique);
 }
 
 export async function getProject(
@@ -291,6 +308,7 @@ export async function findRoleByKey(
   api: ZitadelApi,
   projectId: string,
   roleKey: string,
+  unique = false,
 ): Promise<Json | null> {
   const result = await api.call({
     method: "POST",
@@ -301,15 +319,14 @@ export async function findRoleByKey(
       ],
     },
   });
-  return (
-    asArray(result.body.result).find((role) => role.key === roleKey) ?? null
-  );
+  return selectMatch(result, (role) => role.key === roleKey, unique);
 }
 
 export async function findAppByName(
   api: ZitadelApi,
   projectId: string,
   name: string,
+  unique = false,
 ): Promise<Json | null> {
   const result = await api.call({
     method: "POST",
@@ -318,7 +335,7 @@ export async function findAppByName(
       queries: [{ nameQuery: { name, method: "TEXT_QUERY_METHOD_EQUALS" } }],
     },
   });
-  return asArray(result.body.result).find((app) => app.name === name) ?? null;
+  return selectMatch(result, (app) => app.name === name, unique);
 }
 
 export async function getApp(
@@ -342,6 +359,7 @@ export async function getApp(
 export async function findUserByUsername(
   api: ZitadelApi,
   userName: string,
+  unique = false,
 ): Promise<Json | null> {
   const result = await api.call({
     method: "POST",
@@ -357,18 +375,16 @@ export async function findUserByUsername(
       ],
     },
   });
-  return (
-    asArray(result.body.result).find((user) => user.userName === userName) ??
-    null
-  );
+  return selectMatch(result, (user) => user.userName === userName, unique);
 }
 
 export async function resolveUserId(
   api: ZitadelApi,
   reference: string,
+  unique = false,
 ): Promise<string> {
   if (looksLikeId(reference)) return reference;
-  const user = await findUserByUsername(api, reference);
+  const user = await findUserByUsername(api, reference, unique);
   const id = user?.id ?? user?.userId;
   if (typeof id !== "string") {
     throw new Error(
@@ -382,6 +398,7 @@ export async function findGrant(
   api: ZitadelApi,
   userId: string,
   projectId: string,
+  unique = false,
 ): Promise<Json | null> {
   const result = await api.call({
     method: "POST",
@@ -390,9 +407,9 @@ export async function findGrant(
       queries: [{ userIdQuery: { userId } }, { projectIdQuery: { projectId } }],
     },
   });
-  return (
-    asArray(result.body.result).find(
-      (grant) => grant.userId === userId && grant.projectId === projectId,
-    ) ?? null
+  return selectMatch(
+    result,
+    (grant) => grant.userId === userId && grant.projectId === projectId,
+    unique,
   );
 }

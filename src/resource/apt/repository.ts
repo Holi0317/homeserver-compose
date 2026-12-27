@@ -2,8 +2,14 @@ import { createHash } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
+import {
+  FileIdentitySchema,
+  file,
+  identifyFile,
+  removeFile,
+} from "../file/service.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { sshTarget, type SshTarget } from "../ssh/service.ts";
-import { file } from "../file/service.ts";
 
 /**
  * Apt repository resource kind: converge one apt source in
@@ -19,6 +25,12 @@ import { file } from "../file/service.ts";
  */
 
 const LIST_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const SIGNING_PATH_RE =
+  /^\/(?:etc\/apt\/keyrings|usr\/share\/keyrings)\/[A-Za-z0-9][A-Za-z0-9._-]*\.(?:gpg|asc)$/;
+const cleanupSpec = z.strictObject({
+  ssh: z.string().min(1),
+  identity: FileIdentitySchema,
+});
 const HTTP_URL_RE = /^https:\/\/\S+$/;
 const SUITE_RE = /^[A-Za-z0-9._-]+$/;
 const COMPONENT_RE = /^[a-z0-9][a-z0-9.+-]*$/i;
@@ -66,15 +78,15 @@ export const AptRepositorySpecSchema = z.strictObject({
   /** Absolute path of the signing keyring the list entry refers to. */
   signedBy: z
     .string()
-    .min(1)
     .max(200)
-    .regex(/^\/\S+$/),
+    .regex(SIGNING_PATH_RE, "canonical APT signing keyring path"),
   /** HTTPS location of the armored signing key written to `signedBy`. */
   gpgKeyUrl: HttpUrlSchema,
   /** Header comment of the rendered list file; `{{codename}}` resolves. */
   comment: z
     .string()
     .min(1)
+    .refine((value) => !/[\r\n]/.test(value), "single-line comment")
     .max(200)
     .refine(
       (value) => !UNKNOWN_PLACEHOLDER_RE.test(value),
@@ -94,6 +106,8 @@ export interface AptRepositoryRefreshResult {
     present: boolean;
     /** The list file byte-matches the rendered desired content. */
     contentMatch: boolean;
+    /** Identity of the exact source list observed by File. */
+    listIdentity: string | null;
     /** The keyring file exists. */
     keyringPresent: boolean;
   };
@@ -107,6 +121,9 @@ export interface AptRepositoryApplyResult {
   codename: string;
   /** Digest of the rendered list content. */
   digest: string;
+  listIdentity: string;
+  listCreated: boolean;
+  listPreviousIdentity: string | null;
 }
 
 export interface AptRepositoryResource {
@@ -116,7 +133,11 @@ export interface AptRepositoryResource {
 
 /** Absolute path of the owned source list on the host. */
 export function listFilePath(spec: AptRepositorySpec): string {
-  return `/etc/apt/sources.list.d/${spec.name}.list`;
+  return sourcePath(spec.name);
+}
+
+function sourcePath(name: string): string {
+  return `/etc/apt/sources.list.d/${name}.list`;
 }
 
 /** Resolve the codename placeholders of one field. */
@@ -125,19 +146,20 @@ function substitute(field: string, codename: string): string {
 }
 
 /** Read the host's OS release codename. */
-async function readCodename(target: SshTarget): Promise<string> {
+async function readCodename(
+  target: SshTarget,
+  fingerprint: string,
+): Promise<string> {
   const result = await target.exec({
     command: {
       script: `. /etc/os-release && printf '%s' "$VERSION_CODENAME"`,
     },
+    expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   });
   const codename = result.stdout.trim();
-  if (codename === "") {
-    throw new TerminalError(
-      "/etc/os-release does not define VERSION_CODENAME; the repository " +
-        "spec cannot resolve its {{codename}} placeholders",
-    );
+  if (!SUITE_RE.test(codename)) {
+    throw new TerminalError("/etc/os-release has no valid VERSION_CODENAME");
   }
   return codename;
 }
@@ -163,31 +185,18 @@ function renderList(spec: AptRepositorySpec, codename: string): string {
   return `${lines.join("\n")}\n`;
 }
 
-interface ObservedList {
-  present: boolean;
-  contentMatch: boolean;
-  keyringPresent: boolean;
-}
-
-async function observeList(
-  target: SshTarget,
-  spec: AptRepositorySpec,
-  desired: string,
-): Promise<ObservedList> {
-  const existing = await target.exec({
-    command: ["cat", listFilePath(spec)],
-    okExitCodes: "any",
-    timeoutSec: 60,
-  });
-  const keyring = await target.exec({
-    command: ["test", "-f", spec.signedBy],
-    okExitCodes: "any",
-    timeoutSec: 60,
-  });
+/** Desired state for the File writer, pinned to the parent's resolved host. */
+function sourceSpec(
+  spec: { ssh: string; fingerprint: string },
+  content: string,
+) {
   return {
-    present: existing.exitCode === 0,
-    contentMatch: existing.exitCode === 0 && existing.stdout === desired,
-    keyringPresent: keyring.exitCode === 0,
+    ssh: spec.ssh,
+    expectedHostKeyFingerprint: spec.fingerprint,
+    content,
+    owner: "0",
+    group: "0",
+    mode: "0644",
   };
 }
 
@@ -199,6 +208,7 @@ async function installKeyring(
   target: SshTarget,
   spec: AptRepositorySpec,
   codename: string,
+  fingerprint: string,
 ): Promise<void> {
   await target.exec({
     command: {
@@ -213,50 +223,102 @@ async function installKeyring(
       },
     },
     timeoutSec: 120,
+    expectedHostKeyFingerprint: fingerprint,
   });
 }
 
 export const aptRepository = defineModel({
   name: "AptRepository",
   spec: AptRepositorySpecSchema,
-  snapshotSpec: (spec) => ({ ...spec }),
+  resolveSpec: async (ctx, spec) => {
+    if (ctx.key !== spec.name) {
+      throw new TerminalError(
+        "APT repository key must match the source list name",
+      );
+    }
+    const target = await ctx.run("resolve-apt-repository-target", () => {
+      try {
+        const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
+        return {
+          ssh,
+          fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
+        };
+      } catch (error) {
+        throw new TerminalError(modelErrorMessage(error));
+      }
+    });
+    return { ...spec, ...target };
+  },
+  snapshotSpec: ({ fingerprint: _fingerprint, ...spec }) => spec,
   snapshotError: (error) => modelErrorMessage(error),
 
   refresh: {
     handler: async ({ ctx, spec }): Promise<AptRepositoryRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const codename = await readCodename(target);
+      const codename = await readCodename(target, spec.fingerprint);
       const desired = renderList(spec, codename);
-      const observed = await observeList(target, spec, desired);
+      const list = await ctx.objectClient(file, listFilePath(spec)).refresh({
+        spec: sourceSpec(spec, desired),
+      });
+      const keyringPresent =
+        (await identifyFile(ctx, spec.signedBy, spec)) !== null;
       return {
-        converged: observed.contentMatch && observed.keyringPresent,
-        observed: { codename, ...observed },
+        converged: list.converged && keyringPresent,
+        observed: {
+          codename,
+          present: list.observed.identity !== null,
+          contentMatch:
+            list.observed.digest ===
+            createHash("sha256").update(desired).digest("hex"),
+          listIdentity: list.observed.identity,
+          keyringPresent,
+        },
       };
     },
   },
 
   apply: {
-    handler: async ({ ctx, spec }): Promise<AptRepositoryApplyResult> => {
+    handler: async ({
+      ctx,
+      spec,
+      managedBinding,
+    }): Promise<AptRepositoryApplyResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const codename = await readCodename(target);
+      const path = listFilePath(spec);
+      const writer = ctx.objectClient(file, path);
+      if (await writer.ownershipStatus()) {
+        throw new TerminalError("APT source list is claimed by the File model");
+      }
+      if (await ctx.objectClient(file, spec.signedBy).ownershipStatus()) {
+        throw new TerminalError(
+          "APT signing keyring is claimed by the File model",
+        );
+      }
+      // Inspect both paths before installing the key. File refuses symlinks,
+      // nonregular files and hard links, including in its later source write.
+      const expectedIdentity = await identifyFile(ctx, path, spec);
+      if (
+        managedBinding !== undefined &&
+        expectedIdentity !== null &&
+        expectedIdentity !== cleanupSpec.parse(managedBinding).identity
+      ) {
+        throw new TerminalError("APT source list incarnation changed");
+      }
+      const keyring = await identifyFile(ctx, spec.signedBy, spec);
+      const codename = await readCodename(target, spec.fingerprint);
       const desired = renderList(spec, codename);
-      const before = await observeList(target, spec, desired);
-      // The key download is unconditional: it self-heals a rotated key that
-      // the existence probe cannot see. The list file only rewrites on drift.
-      await installKeyring(target, spec, codename);
-      const outcome = await ctx.objectClient(file, listFilePath(spec)).apply({
-        spec: {
-          ssh: spec.ssh,
-          content: desired,
-          owner: "0",
-          group: "0",
-          mode: "0644",
-        },
+      // Keep the existing key rotation behavior without recording ownership
+      // of this potentially shared keyring.
+      await installKeyring(target, spec, codename, spec.fingerprint);
+      const outcome = await writer.apply({
+        spec: sourceSpec(spec, desired),
+        expectedIdentity,
       });
-      const changed = outcome.changed || !before.keyringPresent;
+      const changed = outcome.changed || keyring === null;
       if (changed) {
         await target.exec({
           command: { script: `apt-get update` },
+          expectedHostKeyFingerprint: spec.fingerprint,
           timeoutSec: 600,
         });
       }
@@ -265,7 +327,44 @@ export const aptRepository = defineModel({
         aptUpdated: changed,
         codename,
         digest: createHash("sha256").update(desired).digest("hex"),
+        listIdentity: outcome.identity,
+        listCreated: outcome.created,
+        listPreviousIdentity: expectedIdentity,
       };
+    },
+  },
+
+  ownership: {
+    target: ({ fingerprint }) => fingerprint,
+    destroySpec: cleanupSpec,
+    check: async ({ ctx, spec, destroySpec }) => {
+      const identity = await identifyFile(ctx, listFilePath(spec), spec);
+      if (identity !== null && identity !== destroySpec.identity) {
+        throw new TerminalError("APT source list incarnation changed");
+      }
+    },
+    bind: ({ spec, applied, refreshed, previous }) =>
+      applied.listIdentity === refreshed.observed.listIdentity &&
+      (applied.listCreated ||
+        (previous.kind === "owned" &&
+          previous.destroySpec.identity === applied.listPreviousIdentity))
+        ? {
+            kind: "owned",
+            destroySpec: { ssh: spec.ssh, identity: applied.listIdentity },
+          }
+        : { kind: "unknown" },
+    destroy: async ({ ctx, key, target, spec }) => {
+      if (!LIST_NAME_RE.test(key) || key.length > 100) {
+        return { outcome: "blocked", reason: "invalid APT source list name" };
+      }
+      const path = sourcePath(key);
+      if (await ctx.objectClient(file, path).ownershipStatus()) {
+        return {
+          outcome: "blocked",
+          reason: "APT source list is claimed by the File model",
+        };
+      }
+      return removeFile(ctx, path, target, spec);
     },
   },
 });

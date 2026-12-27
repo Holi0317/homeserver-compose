@@ -1,7 +1,9 @@
-import * as restate from "@restatedev/restate-sdk";
+import { caddyIngress, INGRESS_KEY } from "../../resource/caddy/config.ts";
+import { caddySite } from "../../resource/caddy/site.ts";
 import { postgresDatabase } from "../../resource/postgres/database.ts";
 import { postgresRole } from "../../resource/postgres/role.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
 import { unit } from "../unit.ts";
 import { api } from "./api.ts";
 import { database } from "./database.ts";
@@ -10,6 +12,7 @@ import { login } from "./login.ts";
 import { network } from "./network.ts";
 import { role } from "./role.ts";
 import { adminPasswordSecret, masterKeySecret } from "./secrets.ts";
+import { site } from "./site.ts";
 
 export type RunInput = Record<string, never>;
 
@@ -29,41 +32,38 @@ export interface RunSummary {
  * then converges the API container (which owns first-instance init and
  * the login-client PAT) followed by the Login UI bound to that PAT.
  * Quadlet/unit applies carry no forced restart (swamp allowRecreate:
- * false parity) — the live identity provider is left to systemd. The
- * postgres and ingress networks stay AppPostgres / AppCaddy owned.
+ * false parity). Publish the public ingress site after both units are applied.
+ * AppPostgres and AppCaddy still own their shared networks.
  */
-export const appZitadel = restate.workflow({
+export const appZitadel = defineWorkflow({
   name: "AppZitadel",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      _input: RunInput,
-    ): Promise<RunSummary> => {
-      const appliedRole = await ctx.objectClient(postgresRole, role.key).apply({
-        spec: role.spec,
-      });
-      const appliedDatabase = await ctx
-        .objectClient(postgresDatabase, database.key)
-        .apply({ spec: database.spec });
-      const appliedDataDir = await unit(ctx, dataDir).apply({});
-      const appliedNetwork = await unit(ctx, network).apply({});
-      await ctx.objectClient(podmanSecret, masterKeySecret.key).apply({
-        spec: masterKeySecret.spec,
-      });
-      await ctx.objectClient(podmanSecret, adminPasswordSecret.key).apply({
-        spec: adminPasswordSecret.spec,
-      });
-      const appliedApi = await unit(ctx, api).apply({});
-      const appliedLogin = await unit(ctx, login).apply({});
+  run: async (scope: WorkflowScope, _input: RunInput): Promise<RunSummary> => {
+    await scope.call(caddyIngress, INGRESS_KEY, "requireReady");
+    const appliedRole = await scope.apply(postgresRole, role.key, {
+      spec: role.spec,
+    });
+    const appliedDatabase = await scope.apply(postgresDatabase, database.key, {
+      spec: database.spec,
+    });
+    const appliedDataDir = await unit(scope, dataDir);
+    const appliedNetwork = await unit(scope, network);
+    await scope.apply(podmanSecret, masterKeySecret.key, {
+      spec: masterKeySecret.spec,
+    });
+    await scope.apply(podmanSecret, adminPasswordSecret.key, {
+      spec: adminPasswordSecret.spec,
+    });
+    const appliedApi = await unit(scope, api);
+    const appliedLogin = await unit(scope, login);
+    await scope.apply(caddySite, site.key, { spec: site.spec });
 
-      return {
-        roleChanged: appliedRole.changed,
-        databaseChanged: appliedDatabase.changed,
-        dataDirChanged: appliedDataDir.changed,
-        networkChanged: appliedNetwork.changed,
-        apiChanged: appliedApi.changed,
-        loginChanged: appliedLogin.changed,
-      };
-    },
+    return {
+      roleChanged: appliedRole.changed,
+      databaseChanged: appliedDatabase.changed,
+      dataDirChanged: appliedDataDir.changed,
+      networkChanged: appliedNetwork.changed,
+      apiChanged: appliedApi.changed,
+      loginChanged: appliedLogin.changed,
+    };
   },
 });

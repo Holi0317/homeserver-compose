@@ -1,8 +1,16 @@
-import * as restate from "@restatedev/restate-sdk";
-import { caddyConfig } from "../../resource/caddy/config.ts";
+import {
+  caddyConfig,
+  caddyIngress,
+  INGRESS_KEY,
+} from "../../resource/caddy/config.ts";
 import { file } from "../../resource/file/service.ts";
 import { podmanSecret } from "../../resource/podman/secret.ts";
+import { defineWorkflow, type WorkflowScope } from "../../runtime/workflow.ts";
+import { site as grafanaSite } from "../grafana/site.ts";
+import { site as httpbinSite } from "../httpbin/site.ts";
+import { site as jellyfinSite } from "../jellyfin/site.ts";
 import { unit } from "../unit.ts";
+import { site as zitadelSite } from "../zitadel/site.ts";
 import { cloudflareSecret } from "./cloudflare-secret.ts";
 import { configDir } from "./config-dir.ts";
 import { ingressConfig } from "./config.ts";
@@ -10,15 +18,12 @@ import { container } from "./container.ts";
 import { dataDir } from "./data-dir.ts";
 import { containerfile, imageBuild } from "./image-build.ts";
 import { network } from "./network.ts";
-import { tailscaleServe } from "./tailscale-serve.ts";
 
 export interface RunInput {
-  /**
-   * True forces a full container restart after config apply (for example,
-   * after an image change). Otherwise the config apply reloads Caddy without
-   * restarting its container, matching the Swamp DAG.
-   */
+  /** Restart the container after config apply, e.g. after an image change. */
   restartContainer: boolean;
+  /** One-time adoption of the exact legacy configuration; never set on a fresh host. */
+  migrateExistingSites?: boolean;
 }
 
 export interface RunSummary {
@@ -26,57 +31,49 @@ export interface RunSummary {
   appliedRemoteDigest: string;
   containerRestarted: boolean;
   imageRebuilt: boolean;
-  tailscaleServeReloaded: boolean;
 }
 
-/**
- * Port of workflows/workflow-app-caddy.yaml: shared roots and the image-build
- * sidechain, followed by config validation/activation/reload, the container,
- * and Tailscale Serve apply/reload.
- */
-export const appCaddy = restate.workflow({
+export const appCaddy = defineWorkflow({
   name: "AppCaddy",
-  handlers: {
-    run: async (
-      ctx: restate.WorkflowContext,
-      input: RunInput,
-    ): Promise<RunSummary> => {
-      await unit(ctx, network).apply({});
-      await unit(ctx, dataDir).apply({});
-      await ctx.objectClient(podmanSecret, cloudflareSecret.key).apply({
-        spec: cloudflareSecret.spec,
-      });
-      await unit(ctx, configDir).apply({});
+  run: async (scope: WorkflowScope, input: RunInput): Promise<RunSummary> => {
+    await unit(scope, network);
+    await unit(scope, dataDir);
+    await scope.apply(podmanSecret, cloudflareSecret.key, {
+      spec: cloudflareSecret.spec,
+    });
+    await unit(scope, configDir);
+    await scope.apply(file, containerfile.key, { spec: containerfile.spec });
+    const rebuilt = await unit(scope, imageBuild, {
+      action: "restart",
+      force: true,
+    });
 
-      await ctx.objectClient(file, containerfile.key).apply({
-        spec: containerfile.spec,
-      });
-      const rebuilt = await unit(ctx, imageBuild).apply({
-        action: "restart",
-        force: true,
-      });
+    const migrate =
+      input.migrateExistingSites === true
+        ? {
+            sites: [
+              zitadelSite.spec,
+              grafanaSite.spec,
+              jellyfinSite.spec,
+              httpbinSite.spec,
+            ],
+          }
+        : undefined;
+    await scope.apply(caddyConfig, INGRESS_KEY, {
+      spec: ingressConfig,
+      migrate,
+    });
+    const appliedContainer = await unit(scope, container, {
+      action: input.restartContainer ? "restart" : "start",
+      force: input.restartContainer,
+    });
+    const deployment = await scope.call(caddyIngress, INGRESS_KEY, "finish");
 
-      const config = ctx.objectClient(caddyConfig, ingressConfig.key);
-      const rendered = await config.render({ spec: ingressConfig.spec });
-      const deployment = await config.apply({ spec: ingressConfig.spec });
-
-      const appliedContainer = await unit(ctx, container).apply({
-        action: input.restartContainer ? "restart" : "start",
-        force: input.restartContainer,
-      });
-      await unit(ctx, tailscaleServe).apply({});
-      const reloaded = await unit(ctx, tailscaleServe).apply({
-        action: "reload",
-        force: true,
-      });
-
-      return {
-        digest: rendered.digest,
-        appliedRemoteDigest: deployment.remoteDigest,
-        containerRestarted: appliedContainer.action === "restart",
-        imageRebuilt: rebuilt.action === "restart",
-        tailscaleServeReloaded: reloaded.action === "reload",
-      };
-    },
+    return {
+      digest: deployment.digest,
+      appliedRemoteDigest: deployment.remoteDigest,
+      containerRestarted: appliedContainer.action === "restart",
+      imageRebuilt: rebuilt.action === "restart",
+    };
   },
 });

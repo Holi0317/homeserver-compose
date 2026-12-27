@@ -10,22 +10,28 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { ObjectContext } from "@restatedev/restate-sdk";
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { modelRoutes, RESOURCE_STATE_KEY } from "../../runtime/model.ts";
+import { secretStore } from "../../secrets/store.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { interpreterArgv } from "../ssh/runner.ts";
-import type { SshExecArgs } from "../ssh/service.ts";
+import type { SshExecArgs, SshPipeArgs } from "../ssh/service.ts";
 import { podmanSecret, type PodmanSecretSpec } from "./secret.ts";
 
 const secret = "db-password";
-const secretId = "5891e8d621e15aef29efca12b";
+const secretId = "a".repeat(25);
+const successorId = "b".repeat(25);
 const cid = "a".repeat(64);
 const pid = "b".repeat(64);
 const privateValue = "fixture-plaintext-do-not-log";
 const routes = modelRoutes(podmanSecret).object;
 const spec: PodmanSecretSpec = { ssh: "athena", secretRef: secret };
+const owner = "TestWorkflow";
+const fingerprint = sshProfileRegistry.resolve("athena").hostKeyFingerprint;
 const directories: string[] = [];
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const directory of directories.splice(0)) {
     await rm(directory, { recursive: true, force: true });
   }
@@ -35,23 +41,42 @@ afterEach(async () => {
 // and the simulated secret store in the temp directory, as on the real host.
 const cli = `#!/usr/bin/env python3
 import json
-import os
 from pathlib import Path
 import sys
 
 fixture = json.loads(Path('fixture.json').read_text())
 args = sys.argv[1:]
-stage = 'unit paths' if Path(sys.argv[0]).name == 'systemd-analyze' else ' '.join(args[:2])
+systemd = Path(sys.argv[0]).name == 'systemd-analyze'
+if not systemd:
+    assert args.pop(0) == '--remote=false'
+stage = 'unit paths' if systemd else ' '.join(args[:2])
+if args[:2] == ['secret', 'create']:
+    stage += ' --replace' if '--replace' in args else ''
+if args and args[0] == 'info':
+    stage = 'store'
 Path('calls').open('a').write(stage + '\\n')
-if stage == fixture.get('fail'):
+present = Path('present')
+identity = present.read_text() if present.exists() else None
+if stage == fixture.get('fail') or (
+    stage == 'secret exists' and fixture.get('failVerify') and Path('removed').exists()
+):
     print('${privateValue}', file=sys.stderr)
     sys.exit(125)
 if stage == 'unit paths':
     print(Path('systemd').absolute())
+elif stage == 'store':
+    print(Path(Path('store').read_text()).absolute())
 elif stage == 'secret exists':
-    sys.exit(0 if Path('present').exists() else 1)
-elif stage == 'secret inspect':
-    print(json.dumps([{'ID': '${secretId}', 'Spec': {'Name': '${secret}'}}]))
+    sys.exit(0 if identity is not None and args[-1] in ('${secret}', identity) else 1)
+elif stage == 'secret inspect' and identity is not None and args[-1] in ('${secret}', identity):
+    print(json.dumps([{'ID': identity, 'Spec': {'Name': '${secret}', 'Hidden': '${privateValue}'}}]))
+elif args[:2] == ['secret', 'create']:
+    assert args[-3:] == ['--', '${secret}', '-']
+    assert (identity is not None) == ('--replace' in args)
+    assert sys.stdin.read() == '${privateValue}'
+    new_id = '${successorId}' if identity == '${secretId}' else '${secretId}'
+    present.write_text(new_id)
+    print(new_id)
 elif stage == 'container ps' and '--all' in args:
     print(*fixture['containerIds'], sep='\\n')
 elif stage == 'pod ps':
@@ -60,9 +85,10 @@ elif stage == 'container inspect':
     print(json.dumps(fixture['containers']))
 elif stage == 'pod inspect':
     print(json.dumps(fixture['pods']))
-elif args == ['secret', 'rm', '--ignore', '--', '${secretId}']:
+elif args == ['secret', 'rm', '--ignore', '--', identity]:
     if not fixture.get('sticky'):
-        Path('present').unlink()
+        present.unlink()
+        Path('removed').touch()
 else:
     sys.exit(125)
 `;
@@ -72,6 +98,7 @@ async function fixture(
     absent?: boolean;
     sticky?: boolean;
     fail?: string;
+    failVerify?: boolean;
     containers?: ReadonlyArray<Record<string, unknown>>;
     containerIds?: readonly string[];
     pods?: ReadonlyArray<Record<string, unknown>>;
@@ -88,11 +115,13 @@ async function fixture(
       containerIds: options.containerIds ?? containers.map((row) => row.Id),
       pods: options.pods ?? [],
       fail: options.fail,
+      failVerify: options.failVerify,
       sticky: options.sticky,
     }),
   );
   await writeFile(join(directory, "calls"), "");
-  if (!options.absent) await writeFile(join(directory, "present"), "");
+  await writeFile(join(directory, "store"), "store-a");
+  if (!options.absent) await writeFile(join(directory, "present"), secretId);
   await writeFile(join(directory, "podman"), cli, { mode: 0o755 });
   await symlink("podman", join(directory, "systemd-analyze"));
   for (const [file, content] of Object.entries(options.files ?? {})) {
@@ -101,47 +130,55 @@ async function fixture(
     await writeFile(path, content);
   }
   const snapshot = { desired: { spec } };
-  const state = new Map([[RESOURCE_STATE_KEY, snapshot]]);
+  const state = new Map<string, unknown>([[RESOURCE_STATE_KEY, snapshot]]);
+  const runScript = async (input: SshExecArgs, stdin?: string) => {
+    expect(input.expectedHostKeyFingerprint).toBe(fingerprint);
+    if (Array.isArray(input.command))
+      throw new Error("expected a staged script");
+    const path = join(directory, "guard.py");
+    await writeFile(path, input.command.script);
+    const shell = input.shell?.shell as Parameters<typeof interpreterArgv>[0];
+    const [program, ...args] = interpreterArgv(shell);
+    const result = spawnSync(
+      program,
+      args.map((word) => (word === "{0}" ? path : word)),
+      {
+        cwd: directory,
+        env: {
+          ...process.env,
+          ...input.shell?.env,
+          PATH: `${directory}:${process.env.PATH}`,
+          QUADLET_UNIT_DIRS: join(directory, "quadlet"),
+        },
+        encoding: "utf8",
+        input: stdin,
+      },
+    );
+    if (result.error) throw result.error;
+    expect(result.stdout).not.toContain(privateValue);
+    expect(result.stderr).not.toContain(privateValue);
+    return {
+      exitCode: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+    };
+  };
   const ctx = {
     key: secret,
+    date: { now: async () => 0 },
+    run: (nameOrFn: string | (() => unknown), fn: () => unknown) =>
+      typeof nameOrFn === "function" ? nameOrFn() : fn(),
     get: async (name: string) => state.get(name) ?? null,
+    set: (name: string, value: unknown) => state.set(name, value),
     clear: (name: string) => state.delete(name),
     objectClient: () => ({
-      exec: async (input: SshExecArgs) => {
-        if (Array.isArray(input.command))
-          throw new Error("expected a staged script");
-        const path = join(directory, "guard.py");
-        await writeFile(path, input.command.script);
-        const shell = input.shell?.shell as Parameters<
-          typeof interpreterArgv
-        >[0];
-        const [program, ...args] = interpreterArgv(shell);
-        const result = spawnSync(
-          program,
-          args.map((word) => (word === "{0}" ? path : word)),
-          {
-            cwd: directory,
-            env: {
-              ...process.env,
-              ...input.shell?.env,
-              PATH: `${directory}:${process.env.PATH}`,
-              QUADLET_UNIT_DIRS: join(directory, "quadlet"),
-            },
-            encoding: "utf8",
-          },
-        );
-        if (result.error) throw result.error;
-        if (
-          result.stdout.includes(privateValue) ||
-          result.stderr.includes(privateValue)
-        ) {
-          throw new Error("destroy leaked private inspect data");
-        }
-        return {
-          exitCode: result.status,
-          stdout: result.stdout,
-          stderr: result.stderr,
-        };
+      exec: runScript,
+      pipeExec: async (input: SshPipeArgs) => {
+        expect(input.localPrefix).toEqual({
+          secretRef: secret,
+          stripNewlines: true,
+        });
+        return runScript(input, privateValue);
       },
     }),
   } as unknown as ObjectContext;
@@ -150,6 +187,17 @@ async function fixture(
     snapshot,
     destroy: (overrides = {}) =>
       routes.destroy(ctx, { spec: { ...spec, ...overrides } }),
+    applyManaged: (expectedVersion: number | null = null, overrides = {}) => {
+      vi.spyOn(secretStore, "verify").mockResolvedValue(undefined);
+      return routes.applyManaged(ctx, {
+        owner,
+        expectedVersion,
+        input: { spec: { ...spec, ...overrides } },
+      });
+    },
+    replace: () => writeFile(join(directory, "present"), successorId),
+    remove: () => rm(join(directory, "present")),
+    changeStore: () => writeFile(join(directory, "store"), "store-b"),
     calls: async () =>
       (await readFile(join(directory, "calls"), "utf8"))
         .trim()
@@ -172,7 +220,7 @@ it("clears the snapshot for an already absent secret without trying removal", as
 }) => {
   const host = await fixture({ absent: true });
   await expect(host.destroy()).resolves.toEqual({ destroyed: true });
-  expect(await host.calls()).toEqual(["secret exists"]);
+  expect(await host.calls()).not.toContain("secret rm");
   expect(await routes.status(host.ctx)).toBeNull();
 });
 
@@ -203,8 +251,10 @@ it("removes by ID and verifies absence, without matching a longer secret name", 
   await expect(host.destroy({ preventDestroy: false })).resolves.toEqual({
     destroyed: true,
   });
-  expect((await host.calls()).slice(-2)).toEqual([
+  expect((await host.calls()).slice(-4)).toEqual([
     "secret rm",
+    "store",
+    "secret exists",
     "secret exists",
   ]);
   expect(await routes.status(host.ctx)).toBeNull();
@@ -365,3 +415,133 @@ it.each([
     expect(await routes.status(host.ctx)).toEqual(host.snapshot);
   },
 );
+
+it.each([true, false])(
+  "only binds a newly created secret (initially absent: %s)",
+  async (absent) => {
+    const host = await fixture({ absent });
+    const { claim, result } = await host.applyManaged();
+    expect(result.created).toBe(absent);
+    expect(claim.binding).toBe(absent ? "owned" : "unknown");
+    expect(await host.calls()).toContain(
+      absent ? "secret create" : "secret create --replace",
+    );
+    const receipt = await routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    });
+    expect(receipt.outcome).toBe(absent ? "removed" : "blocked");
+    expect((await host.calls()).includes("secret rm")).toBe(absent);
+  },
+);
+
+it("moves the binding to the replacement ID on a subsequent managed apply", async () => {
+  const host = await fixture({ absent: true });
+  const first = await host.applyManaged();
+  const { claim, result } = await host.applyManaged(first.claim.version);
+  expect(result).toEqual({ secretId: successorId, created: false });
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).resolves.toMatchObject({ outcome: "removed" });
+});
+
+it("preserves a managed protection when a later apply omits the flag", async () => {
+  const host = await fixture({ absent: true });
+  const first = await host.applyManaged(null, { preventDestroy: true });
+  const { claim } = await host.applyManaged(first.claim.version);
+  expect(claim).toMatchObject({ binding: "owned", protected: true });
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringContaining("protected"),
+  });
+  expect(await host.calls()).not.toContain("secret rm");
+});
+
+it.each([
+  ["secret incarnation changed", "replace"],
+  ["secret store changed", "changeStore"],
+] as const)("retains the claim when the %s", async (reason, change) => {
+  const host = await fixture({ absent: true });
+  const { claim } = await host.applyManaged();
+  await host[change]();
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringContaining(reason),
+  });
+  await expect(host.applyManaged(claim.version)).rejects.toThrow(
+    change === "replace" ? /incarnation changed/ : /target does not match/,
+  );
+  expect(await host.calls()).not.toContain("secret rm");
+  expect(await host.calls()).not.toContain("secret create --replace");
+  expect(await routes.ownershipStatus(host.ctx)).toEqual(claim);
+});
+
+it("returns a blocked outcome for a live consumer without releasing the claim", async () => {
+  const host = await fixture({
+    absent: true,
+    files: { "quadlet/app.container": `[Container]\nSecret=${secret}\n` },
+  });
+  const { claim } = await host.applyManaged();
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).resolves.toMatchObject({
+    outcome: "blocked",
+    reason: expect.stringMatching(/in use by unit .*app\.container/),
+  });
+  expect(await host.calls()).not.toContain("secret rm");
+  expect(await routes.ownershipStatus(host.ctx)).toEqual(claim);
+});
+
+it("retains ownership when removal happened but the absence probe failed", async () => {
+  const host = await fixture({ absent: true, failVerify: true });
+  const { claim } = await host.applyManaged();
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).rejects.toThrow(/verify secret absence failed \(exit 125\)/);
+  expect(await host.calls()).toContain("secret rm");
+  expect(await routes.ownershipStatus(host.ctx)).toEqual(claim);
+  expect(await routes.status(host.ctx)).not.toBeNull();
+});
+
+it("reports already absent only after checking the bound ID", async () => {
+  const host = await fixture({ absent: true });
+  const { claim } = await host.applyManaged();
+  await host.remove();
+  await expect(
+    routes.destroyManaged(host.ctx, {
+      owner,
+      target: claim.target,
+      version: claim.version,
+    }),
+  ).resolves.toMatchObject({ outcome: "alreadyAbsent" });
+  expect((await host.calls()).slice(-2)).toEqual([
+    "secret exists",
+    "secret exists",
+  ]);
+  expect(await host.calls()).not.toContain("secret rm");
+});

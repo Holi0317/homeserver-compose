@@ -8,9 +8,10 @@ Model definitions live in `src/resource/`, instance declarations and workflows
 in `src/app/`. Register each Restate service in `src/worker.ts`. The shared
 model API is [`defineModel`](../src/runtime/model.ts).
 
-This guide describes the **target contract** for model authors. Today the
-wrapper provides snapshots and kind-specific destroy handlers. Managed claims,
-reviewed cleanup and `forget` are design decisions, not available operations.
+Resource-applying workflows declare models through `defineWorkflow`; the
+workflow name owns the resulting inventory, regardless of run ID or parent.
+Managed retirement is opt-in by kind and remains blocked where exact identity,
+consumer safety, or permission cannot be verified.
 
 ## Choosing a resource boundary
 
@@ -77,7 +78,8 @@ of ownership. Unknown ownership blocks cleanup; it is not an external binding.
 `defineModel` creates a virtual object. `name` is the Restate service name;
 `spec` is the Zod schema for desired state. `refresh` and `apply` are required;
 `destroy` is optional. Put domain-specific handlers under `methods`. The names
-`refresh`, `apply`, `destroy` and `status` are reserved.
+`refresh`, `apply`, `destroy`, `status`, and the managed lifecycle routes are
+reserved.
 
 A workflow addresses the resource by key and supplies an explicit spec:
 
@@ -94,6 +96,39 @@ validated as `{ spec, ...args }`. A method declares its own `args` schema;
 without one it has no `args`. The generated `status` handler needs no spec.
 `description`, `metadata` and `options` configure the Restate object and its
 handlers, not the desired state of a particular instance.
+
+### Opt-in managed calls
+
+An opted-in model accepts `applyManaged({ owner, expectedVersion, input })`,
+where `input` is the same envelope as standalone `apply`. Use
+`expectedVersion: null` for an unclaimed resource. `ownershipStatus` reads the
+current claim without remote I/O. Refresh still only updates the inspection
+snapshot. Standalone mutations are rejected while a claim exists.
+
+The managed result separates `converged` from the claim's readiness for
+retirement. `destroyManaged` and `forgetManaged` take an explicit `{ owner,
+target, version }` from that claim. Cleanup can forget only verified external
+assertions; a blocked destroy does not fall back to forget. `AptPackages`
+retirement leaves installed packages alone and does not contact SSH.
+
+Managed `File` retirement uses the bound target, canonical key and file
+identity, not the desired contents or its secret references. Applying over an
+existing path does not grant deletion rights. Paths through symlinks and files
+with multiple hard links are refused. Coordinate separately with anything that
+writes the same path outside the File model.
+
+For `SystemdUnit`, a process-only declaration can be forgotten without
+stopping or disabling the unit. Owned retirement checks the source and
+running unit identity, stops the unit, removes only its recorded enablement
+links, and verifies absence after daemon reload. It does not use
+`systemctl disable` to remove additional links or follow `Also=`. The default
+source protection remains in effect. Quadlet networks remain blocked until
+live consumer checks are available.
+
+`overrideApply` uses the same claim coordinates plus the apply `input` and an
+audit reason. It is reserved for operators with trusted worker ingress access.
+It advances the version and freezes cleanup even if the override reports
+convergence. Only a subsequent managed apply can reconcile the claim.
 
 ## `apply`: reconcile a declaration
 
@@ -244,12 +279,14 @@ or workflow destroy the owner uses these rules:
 - **Unknown or protected** → block both actions until resolved. Do not infer
   consent from a missing handler, an omitted flag or an old snapshot.
 
-### Standalone owner `forget` (follow-up)
+### Standalone owner `forget`
 
 To retain a managed database or take over cleanup after a broken destroy,
 ask the workflow owner to forget one resource by kind, key and generation.
 This is an immediate handoff, not a change to a future prune action. It can
 remove an active entry or any pending entry, including a blocked queue head.
+
+Use `lab workflow forget <workflow> <model> <key> --generation N --reason <text>`.
 
 Validate the recorded claim, target, protections and version, not the live
 artifact. An unreachable host must not prevent handoff. Serialize with owner
@@ -344,13 +381,12 @@ configuration. These are not additional workflow declarations. The model must
 know which artifacts it manages and distinguish them from resources it merely
 references.
 
-### Refactoring with `adoptFrom` (follow-up)
+### Refactoring with `adoptFrom`
 
-Initially, reject every competing workflow. Moving code into a helper or
-calling a workflow from a different parent does not change its owner. Renaming
-the workflow service does. The planned `defineWorkflow` option
-`adoptFrom?: string[]` defaults to `[]` and names previous workflow services
-whose claims this workflow may take over during a refactor.
+Moving code into a helper or calling a workflow from a different parent does
+not change its owner. Renaming the workflow service does. The `defineWorkflow`
+option `adoptFrom` defaults to `[]` and names previous workflow services whose
+claims this workflow may take over during a refactor.
 
 For example, when splitting database management out of `AppGrafana`, use
 these options on the new workflow:
@@ -411,8 +447,9 @@ For example, if the Quadlet is removed but its secret still has a consumer,
 never called. Retry starts at the secret.
 
 Workflow destroy covers pending entries followed by active declarations in
-reverse order of first dispatch. It never traverses children. Its confirmation
-interface is a workflow decision, not part of the model contract.
+reverse order of first dispatch. It never traverses children. Use
+`lab workflow status <workflow>` before running `lab workflow prune <workflow>
+--generation N` or `lab workflow destroy <workflow> --generation N --confirm <workflow>`.
 
 ### Existing protections and overrides
 

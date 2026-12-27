@@ -1,19 +1,10 @@
-import { createHash } from "node:crypto";
+import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import type { ExclusiveHandlerContext } from "../../runtime/model.ts";
-import {
-  sshTarget,
-  type SshExecResult,
-  type SshTarget,
-} from "../ssh/service.ts";
+import { sshProfileRegistry } from "../ssh/profiles.ts";
+import { sshTarget } from "../ssh/service.ts";
 
-/**
- * Valkey ACL plumbing, ported from the swamp-era
- * extensions/models/valkey/_lib.ts. Commands run inside the managed
- * container over its container-local Unix socket; the admin credential is
- * resolved from 1Password inside the SSH model and travels as stdin, so
- * neither a journaled invocation input nor a remote argv carries its value.
- */
+/** Valkey ACLs are managed over the container-local Unix socket. */
 
 export const ValkeyTargetSpecSchema = z.strictObject({
   /** Name of the SSH connection profile. */
@@ -21,199 +12,242 @@ export const ValkeyTargetSpecSchema = z.strictObject({
   /** Per-command timeout passed to the SSH model. */
   timeoutSeconds: z.number().int().positive().default(120),
   /** Name of the running Valkey container. */
-  containerName: z.string().min(1).default("valkey"),
+  containerName: z
+    .string()
+    .regex(/^[A-Za-z0-9][A-Za-z0-9_.-]*$/)
+    .default("valkey"),
 });
 
-export type ValkeyTargetSpec = z.input<typeof ValkeyTargetSpecSchema>;
+const VALKEY_SOCKET = "/data/valkey.sock";
 
-/** Path of the management Unix socket inside the Valkey container. */
-export const VALKEY_SOCKET = "/data/valkey.sock";
-
-/** Quote a string for safe use as a single literal POSIX shell word. */
-export function shlexQuote(value: string): string {
-  return `'${value.replaceAll("'", "'\\''")}'`;
+export interface ResolvedValkeyTarget {
+  ssh: string;
+  hostKeyFingerprint: string;
+  podmanUser: string;
 }
 
-/** Hex-encoded SHA-256 digest of a password, for `#<hash>` ACL rules. */
-export function sha256Hex(password: string): string {
-  return createHash("sha256").update(password, "utf8").digest("hex");
-}
-
-export interface AclUser {
-  name: string;
-  on: boolean;
-  nopass: boolean;
-  passwordHashes: string[];
-  keys: string[];
-  channels: string[];
-  commands: string[];
-  selectors: string[];
-}
-
-/** Parse one `ACL LIST` rule line into its structural parts.
- *
- * Tokens are grouped by prefix: flags (`on`, `off`, `nopass`), passwords
- * (`#hash`), key patterns (`~pat` and `%R~`-style), channel patterns
- * (`&pat`), command rules (`+rule`, `-rule`), and inline selectors (`(...)`).
- */
-export function parseAclRule(name: string, line: string): AclUser {
-  const tokens = line.trim().split(/\s+/);
-  if (tokens[0] !== "user" || tokens[1] !== name) {
-    throw new Error(`ACL LIST line does not describe user ${name}`);
-  }
-  const user: AclUser = {
-    name,
-    on: false,
-    nopass: false,
-    passwordHashes: [],
-    keys: [],
-    channels: [],
-    commands: [],
-    selectors: [],
-  };
-  for (const token of tokens.slice(2)) {
-    if (token === "on") user.on = true;
-    else if (token === "off") user.on = false;
-    else if (token === "nopass") user.nopass = true;
-    else if (token.startsWith("#")) user.passwordHashes.push(token.slice(1));
-    else if (token.startsWith("~") || token.startsWith("%")) {
-      user.keys.push(token);
-    } else if (token.startsWith("&")) user.channels.push(token);
-    else if (token.startsWith("+") || token.startsWith("-")) {
-      user.commands.push(token);
-    } else if (token.startsWith("(")) user.selectors.push(token);
-    // Unknown flag words (e.g. sanitize-payload) carry no desired-state
-    // meaning for this model and are ignored.
-  }
-  return user;
-}
-
-/** Extract a user rule line from `ACL LIST --raw` output. */
-export function parseAclList(stdout: string, name: string): AclUser | null {
-  for (const line of stdout.split("\n")) {
-    const trimmed = line.trim();
-    const tokens = trimmed.split(/\s+/);
-    if (tokens[0] === "user" && tokens[1] === name) {
-      return parseAclRule(name, trimmed);
+export async function resolveValkeyTarget(
+  ctx: ExclusiveHandlerContext,
+  profile?: string,
+): Promise<ResolvedValkeyTarget> {
+  return await ctx.run("resolve-valkey-target", () => {
+    try {
+      const ssh = profile ?? sshProfileRegistry.defaultName();
+      const { hostKeyFingerprint, user, sudo } =
+        sshProfileRegistry.resolve(ssh);
+      return {
+        ssh,
+        hostKeyFingerprint,
+        podmanUser: sudo ? "root" : user,
+      };
+    } catch (error) {
+      throw new TerminalError(
+        error instanceof Error
+          ? error.message
+          : "Cannot resolve Valkey SSH target",
+      );
     }
-  }
-  return null;
+  });
 }
 
-function sorted(value: string[]): string[] {
-  return [...value].sort();
+type ValkeyTarget = ResolvedValkeyTarget & {
+  containerName: string;
+  timeoutSeconds: number;
+  adminSecretRef: string;
+};
+
+export function valkeyUserIdentity(
+  spec: ValkeyTarget & { userName: string },
+): string {
+  // Aliases of the same SSH host and Podman store address the same instance.
+  return JSON.stringify([
+    spec.hostKeyFingerprint,
+    spec.podmanUser,
+    spec.containerName,
+    VALKEY_SOCKET,
+    spec.userName,
+  ]);
 }
 
-/** Build `ACL SETUSER` directives converging the observed user to the
- * desired state. Returns an empty array when no drift exists.
- */
+const AclUserSchema = z.strictObject({
+  on: z.boolean(),
+  nopass: z.boolean(),
+  passwordCount: z.int().nonnegative(),
+  passwordMatches: z.boolean(),
+  keys: z.array(z.string()),
+  channels: z.array(z.string()),
+  commands: z.array(z.string()),
+  hasSelectors: z.boolean(),
+});
+
+export type AclUser = z.infer<typeof AclUserSchema>;
+
+function sameRules(actual: string[], desired: string[]): boolean {
+  if (actual.length !== desired.length) return false;
+  const sortedDesired = desired.toSorted();
+  return actual
+    .toSorted()
+    .every((rule, index) => rule === sortedDesired[index]);
+}
+
+/** Build ACL SETUSER rules without loading or returning any password material. */
 export function aclSetUserDirectives(
   desired: {
-    on: boolean;
-    passwordHash: string | null;
-    keys: string[];
-    channels: string[];
+    enabled: boolean;
+    secretRef?: string;
+    keyPatterns: string[];
+    channelPatterns: string[];
     commands: string[];
   },
   observed: AclUser | null,
-): string[] {
-  const directives: string[] = [];
+): { rules: string[]; updatePassword: boolean } {
+  const rules: string[] = [];
+  const wantsPassword = desired.secretRef !== undefined;
   if (observed === null) {
-    directives.push(desired.on ? "on" : "off");
-    if (desired.passwordHash !== null) {
-      directives.push(`#${desired.passwordHash}`);
-    } else {
-      directives.push("nopass");
-    }
-    directives.push(...desired.keys, ...desired.channels, ...desired.commands);
-    return directives;
+    rules.push(desired.enabled ? "on" : "off");
+    if (!wantsPassword) rules.push("nopass");
+    rules.push(
+      ...desired.keyPatterns,
+      ...desired.channelPatterns,
+      ...desired.commands,
+    );
+    return { rules, updatePassword: wantsPassword };
   }
-  if (observed.on !== desired.on) {
-    directives.push(desired.on ? "on" : "off");
+  if (observed.on !== desired.enabled) {
+    rules.push(desired.enabled ? "on" : "off");
   }
-  const passwordDrift =
-    desired.passwordHash === null
-      ? observed.passwordHashes.length > 0 || observed.nopass !== true
-      : observed.nopass === true ||
-        !observed.passwordHashes.includes(desired.passwordHash) ||
-        observed.passwordHashes.length !== 1;
+  const passwordDrift = wantsPassword
+    ? observed.nopass ||
+      !observed.passwordMatches ||
+      observed.passwordCount !== 1
+    : observed.passwordCount > 0 || !observed.nopass;
   if (passwordDrift) {
-    directives.push("resetpass");
-    if (desired.passwordHash === null) directives.push("nopass");
-    else directives.push(`#${desired.passwordHash}`);
+    rules.push("resetpass");
+    if (!wantsPassword) rules.push("nopass");
   }
-  if (sorted(observed.keys).join("|") !== sorted(desired.keys).join("|")) {
-    directives.push("resetkeys", ...desired.keys);
+  if (!sameRules(observed.keys, desired.keyPatterns)) {
+    rules.push("resetkeys", ...desired.keyPatterns);
   }
-  if (
-    sorted(observed.channels).join("|") !== sorted(desired.channels).join("|")
-  ) {
-    directives.push("resetchannels", ...desired.channels);
+  if (!sameRules(observed.channels, desired.channelPatterns)) {
+    rules.push("resetchannels", ...desired.channelPatterns);
   }
-  if (
-    sorted(observed.commands).join("|") !== sorted(desired.commands).join("|")
-  ) {
-    directives.push("-@all", ...desired.commands);
+  if (!sameRules(observed.commands, desired.commands)) {
+    rules.push("-@all", ...desired.commands);
   }
-  if (observed.selectors.length > 0) {
-    directives.push("clearselectors");
-  }
-  return directives;
+  if (observed.hasSelectors) rules.push("clearselectors");
+  return { rules, updatePassword: wantsPassword && passwordDrift };
 }
 
-/** Run an ACL command inside the managed Valkey container.
- *
- * valkey-cli does not always exit non-zero on error replies — an `(error)`
- * or `NOAUTH` reply on stdout is treated as a failure as well. The command
- * authenticates as the admin user over the container-local Unix socket; the
- * credential is piped through stdin and never crosses a remote argv.
- */
+// Only the remote script sees ACL password verifiers. Secret templates travel
+// through stdin, and valkey-cli receives a new verifier via its last stdin arg.
+const ACL_SCRIPT = `import hashlib
+import json
+import os
+import pwd
+import subprocess
+import sys
+
+def main():
+    container, podman_user, socket, has_password, args = json.loads(os.environ["VALKEY_ACL_REQUEST"])
+    if pwd.getpwuid(os.geteuid()).pw_name != podman_user:
+        sys.exit("Podman execution user changed")
+
+    data = sys.stdin.buffer.read()
+    if data.count(b"\\0") != int(has_password):
+        sys.exit("Invalid Valkey credential input")
+    admin, _, password = data.partition(b"\\0")
+    env = {**os.environb, b"VALKEYCLI_AUTH": admin}
+    digest = hashlib.sha256(password).hexdigest() if has_password else None
+    operation = args[0]
+    verifier = ("#" + digest).encode() if operation == "SETUSER" and digest is not None else None
+    cli = ["podman", "exec", "-i", "--env=VALKEYCLI_AUTH", "--", container,
+           "valkey-cli", "-s", socket, "--user", "default", "--json", "-e"]
+    if verifier is not None:
+        cli.append("-x")
+    result = subprocess.run(cli + ["ACL"] + args, input=verifier, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True)
+    reply = json.loads(result.stdout)
+    if operation == "GETUSER":
+        if reply is None:
+            print("null")
+            return
+        print(json.dumps({
+            "on": "on" in reply["flags"],
+            "nopass": "nopass" in reply["flags"],
+            "passwordCount": len(reply["passwords"]),
+            "passwordMatches": digest in reply["passwords"],
+            "keys": reply["keys"].split(),
+            "channels": reply["channels"].split(),
+            "commands": reply["commands"].split(),
+            "hasSelectors": bool(reply["selectors"]),
+        }))
+    elif operation == "DELUSER":
+        if type(reply) is not int or reply not in (0, 1):
+            sys.exit("Invalid Valkey ACL deletion reply")
+    elif reply != "OK":
+        sys.exit("Invalid Valkey ACL mutation reply")
+
+try:
+    main()
+except (OSError, ValueError, TypeError, KeyError, subprocess.CalledProcessError):
+    sys.exit("Valkey ACL command failed")
+`;
+
 export async function execAcl(
   ctx: ExclusiveHandlerContext,
-  target: {
-    ssh?: string;
-    timeoutSeconds?: number;
-    containerName?: string;
-    adminSecretRef: string;
-  },
-  args: string[],
-): Promise<SshExecResult> {
-  const ssh: SshTarget = sshTarget(ctx, target.ssh);
-  const script = [
-    "v=$(cat);",
-    "podman",
-    "exec",
-    shlexQuote(target.containerName ?? "valkey"),
-    "valkey-cli",
-    "-s",
-    shlexQuote(VALKEY_SOCKET),
-    "--no-auth-warning",
-    '-a "$v"',
-    "--raw",
-    ...args.map(shlexQuote),
-  ].join(" ");
-  const result = await ssh.pipeExec({
-    localPrefix: {
-      text: "{{secret:adminPassword}}",
-      secretReferences: { adminPassword: target.adminSecretRef },
-    },
-    command: { script },
-    timeoutSec: target.timeoutSeconds ?? 120,
-  });
-  const reply = result.stdout.trimStart();
-  const failed =
-    result.exitCode !== 0 ||
-    reply.startsWith("(error)") ||
-    reply.startsWith("NOAUTH");
-  if (failed) {
-    throw new Error(
-      `Valkey command failed (${args.join(" ")}): ${[
-        result.stderr.trim(),
-        result.stdout.trim(),
-      ]
-        .filter(Boolean)
-        .join(" | ")}`,
-    );
+  target: ValkeyTarget,
+  args: ["GETUSER" | "SETUSER" | "SAVE" | "DELUSER", ...string[]],
+  passwordRef?: string,
+): Promise<string> {
+  const message = `Valkey ACL ${args[0]} failed`;
+  const distinctPassword =
+    passwordRef !== undefined && passwordRef !== target.adminSecretRef;
+  const passwordInput =
+    passwordRef === undefined
+      ? ""
+      : `\0{{secret:${distinctPassword ? "password" : "admin"}}}`;
+  try {
+    const result = await sshTarget(ctx, target.ssh).pipeExec({
+      localPrefix: {
+        text: `{{secret:admin}}${passwordInput}`,
+        secretReferences: {
+          admin: target.adminSecretRef,
+          ...(distinctPassword && { password: passwordRef }),
+        },
+      },
+      command: { script: ACL_SCRIPT },
+      shell: {
+        shell: "python",
+        env: {
+          VALKEY_ACL_REQUEST: JSON.stringify([
+            target.containerName,
+            target.podmanUser,
+            VALKEY_SOCKET,
+            passwordRef !== undefined,
+            args,
+          ]),
+        },
+      },
+      timeoutSec: target.timeoutSeconds,
+      expectedHostKeyFingerprint: target.hostKeyFingerprint,
+    });
+    if (result.exitCode === 0) return result.stdout;
+  } catch (error) {
+    if (error instanceof TerminalError) throw new TerminalError(message);
   }
-  return result;
+  throw new Error(message);
+}
+
+export async function inspectAclUser(
+  ctx: ExclusiveHandlerContext,
+  target: ValkeyTarget,
+  name: string,
+  passwordRef?: string,
+): Promise<AclUser | null> {
+  const output = await execAcl(ctx, target, ["GETUSER", name], passwordRef);
+  try {
+    return AclUserSchema.nullable().parse(JSON.parse(output));
+  } catch {
+    throw new Error("Valkey ACL GETUSER returned an invalid observation");
+  }
 }

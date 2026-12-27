@@ -12,7 +12,8 @@ import { machine } from "./app/machine/workflow.ts";
 import { machineBootstrap } from "./app/machine/bootstrap.ts";
 import { machineStorage } from "./app/machine/storage.ts";
 import { appZitadel } from "./app/zitadel/workflow.ts";
-import { caddyConfig } from "./resource/caddy/config.ts";
+import { caddyConfig, caddyIngress } from "./resource/caddy/config.ts";
+import { caddySite } from "./resource/caddy/site.ts";
 import { file } from "./resource/file/service.ts";
 import { podmanSecret } from "./resource/podman/secret.ts";
 import { postgresDatabase } from "./resource/postgres/database.ts";
@@ -26,6 +27,7 @@ import { zitadelGrant } from "./resource/zitadel/grant.ts";
 import { zitadelOidcApp } from "./resource/zitadel/oidc-app.ts";
 import { zitadelProject } from "./resource/zitadel/project.ts";
 import { zitadelRole } from "./resource/zitadel/role.ts";
+import { workflowDispatch, workflowOwner } from "./runtime/workflow.ts";
 
 /**
  * Restate worker endpoint for migrated apps. One kind object per resource
@@ -34,7 +36,11 @@ import { zitadelRole } from "./resource/zitadel/role.ts";
  */
 void restate.serve({
   services: [
+    workflowOwner,
+    workflowDispatch,
     caddyConfig,
+    caddyIngress,
+    caddySite,
     systemdUnit,
     podmanSecret,
     file,

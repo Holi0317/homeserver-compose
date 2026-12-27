@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import {
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
@@ -20,14 +28,19 @@ function fakeContext(
     metadata?: { mode: string; owner: string; group: string };
     writeError?: boolean;
     afterWrite?: () => Promise<void>;
+    key?: string;
+    probeError?: boolean;
+    removeError?: boolean;
   } = {},
 ) {
   const state = new Map<string, unknown>();
   const writes: WriteCall[] = [];
+  const operations: string[] = [];
+  let version = 0;
   let remoteReads = 0;
   let { digest, metadata } = options;
   const ctx = {
-    key: "/etc/example.conf",
+    key: options.key ?? "/etc/example.conf",
     date: { now: async () => Date.parse("2026-12-13T00:00:00Z") },
     run: (_name: string, fn: () => unknown) => fn(),
     get: async (stateKey: string) => state.get(stateKey) ?? null,
@@ -35,35 +48,50 @@ function fakeContext(
     clear: (stateKey: string) => state.delete(stateKey),
     objectClient() {
       return {
-        exec: async (input: { command: string[] }) => {
-          remoteReads += 1;
-          if (input.command[0] === "stat") {
-            return {
-              stdout: metadata
-                ? `${metadata.mode} ${metadata.owner} ${metadata.group}\n`
-                : "",
-              stderr: "",
-              exitCode: metadata ? 0 : 1,
-            };
+        exec: async ({ shell }: { shell: { env: Record<string, string> } }) => {
+          const { ACTION, IDENTITY } = shell.env;
+          operations.push(ACTION);
+          if (ACTION === "remove") {
+            if (options.removeError) throw new Error("remote removal failed");
+            if (!digest)
+              return { stdout: JSON.stringify({ outcome: "alreadyAbsent" }) };
+            if (IDENTITY !== `1:2:${version}`) {
+              return {
+                stdout: JSON.stringify({
+                  outcome: "blocked",
+                  reason: "file incarnation changed",
+                }),
+              };
+            }
+            digest = null;
+            return { stdout: JSON.stringify({ outcome: "removed" }) };
           }
+          remoteReads += 1;
+          if (options.probeError) throw new Error("remote inspection failed");
           return {
-            stdout: digest ? `${digest}  /etc/example.conf\n` : "",
-            stderr: "",
-            exitCode: digest ? 0 : 1,
+            stdout: JSON.stringify({
+              file: digest
+                ? { digest, metadata, identity: `1:2:${version}` }
+                : null,
+            }),
           };
         },
-        writeFile: async (input: WriteCall) => {
-          writes.push(input);
-          if (options.writeError) {
-            throw new Error(`upload failed while sending ${input.content}`);
-          }
-          digest = createHash("sha256").update(input.content).digest("hex");
-          metadata = {
-            mode: input.mode ?? "644",
-            owner: input.owner ?? "0",
-            group: input.group ?? "0",
-          };
+        pipeExec: async (request: {
+          localPrefix: { text: string };
+          shell: { env: Record<string, string> };
+        }) => {
+          const { MODE, OWNER, GROUP } = request.shell.env;
+          const content = request.localPrefix.text;
+          operations.push("write");
+          writes.push({ content, mode: MODE, owner: OWNER, group: GROUP });
+          if (options.writeError)
+            throw new Error(`upload failed while sending ${content}`);
+          digest = createHash("sha256").update(content).digest("hex");
+          metadata = { mode: MODE, owner: OWNER, group: GROUP };
           await options.afterWrite?.();
+          return {
+            stdout: JSON.stringify({ file: { identity: `1:2:${++version}` } }),
+          };
         },
       };
     },
@@ -71,6 +99,10 @@ function fakeContext(
   return {
     ctx,
     writes,
+    operations,
+    replace: () => {
+      version++;
+    },
     remoteReads: () => remoteReads,
   };
 }
@@ -148,7 +180,7 @@ it("converges the Grafana dashboard with the checked-in bytes", async ({
   const { ctx, writes } = fakeContext();
   const { spec } = dashboardHost;
 
-  expect(await routes.object.apply(ctx, { spec })).toEqual({
+  expect(await routes.object.apply(ctx, { spec })).toMatchObject({
     changed: true,
     digest,
   });
@@ -159,7 +191,7 @@ it("converges the Grafana dashboard with the checked-in bytes", async ({
     converged: true,
     observed: { digest },
   });
-  expect(await routes.object.apply(ctx, { spec })).toEqual({
+  expect(await routes.object.apply(ctx, { spec })).toMatchObject({
     changed: false,
     digest,
   });
@@ -188,7 +220,7 @@ it("observes new source bytes only on the next invocation", async ({
       group: "0",
       sourcePath: relative(filesRoot, path),
     };
-    expect(await routes.object.apply(ctx, { spec })).toEqual({
+    expect(await routes.object.apply(ctx, { spec })).toMatchObject({
       changed: true,
       digest: createHash("sha256").update(original).digest("hex"),
     });
@@ -304,4 +336,153 @@ it("file apply corrects metadata drift even when content matches", async ({
     owner: "65534",
     group: "65534",
   });
+});
+
+const managedSpec = { content: "secret file contents", owner: "0", group: "0" };
+
+it("a parent cannot overwrite a file that appeared after observing absence", async ({
+  expect,
+}) => {
+  const { ctx, writes } = fakeContext({
+    digest: createHash("sha256").update("a successor").digest("hex"),
+    metadata: { mode: "644", owner: "0", group: "0" },
+  });
+  await expect(
+    routes.object.apply(ctx, {
+      spec: managedSpec,
+      expectedIdentity: null,
+    }),
+  ).rejects.toThrow(/file incarnation changed/);
+  expect(writes).toEqual([]);
+});
+
+it("retires a created file without content and cannot delete a successor on retry", async ({
+  expect,
+}) => {
+  const { ctx, operations } = fakeContext();
+  const owner = "WorkflowOne";
+  const input = { spec: managedSpec };
+  const { claim } = await routes.object.applyManaged(ctx, {
+    owner,
+    expectedVersion: null,
+    input,
+  });
+  expect(claim.binding).toBe("owned");
+  expect(JSON.stringify(await routes.object.status(ctx))).not.toContain(
+    managedSpec.content,
+  );
+  const request = { owner, target: claim.target, version: claim.version };
+  const receipt = await routes.object.destroyManaged(ctx, request);
+  expect(receipt.outcome).toBe("removed");
+  const successor = await routes.object.applyManaged(ctx, {
+    owner: "WorkflowTwo",
+    expectedVersion: null,
+    input,
+  });
+  await expect(routes.object.destroyManaged(ctx, request)).resolves.toEqual(
+    receipt,
+  );
+  expect(operations.filter((action) => action === "remove")).toHaveLength(1);
+  expect(await routes.object.ownershipStatus(ctx)).toEqual(successor.claim);
+});
+
+it("keeps existing files unowned and keeps claims on replacement or removal failure", async ({
+  expect,
+}) => {
+  const owner = "WorkflowOne";
+  const input = { spec: managedSpec };
+  const existing = fakeContext({
+    digest: createHash("sha256").update(managedSpec.content).digest("hex"),
+    metadata: { mode: "644", owner: "0", group: "0" },
+  });
+  const old = await routes.object.applyManaged(existing.ctx, {
+    owner,
+    expectedVersion: null,
+    input,
+  });
+  expect(old.claim.binding).toBe("unknown");
+  const { ctx, replace } = fakeContext({ removeError: true });
+  const { claim } = await routes.object.applyManaged(ctx, {
+    owner,
+    expectedVersion: null,
+    input,
+  });
+  const request = { owner, target: claim.target, version: claim.version };
+  await expect(routes.object.destroyManaged(ctx, request)).rejects.toThrow(
+    /remote removal failed/,
+  );
+  replace();
+  await expect(
+    routes.object.applyManaged(ctx, {
+      owner,
+      expectedVersion: claim.version,
+      input,
+    }),
+  ).rejects.toThrow(/incarnation changed/);
+  expect(await routes.object.ownershipStatus(ctx)).toEqual(claim);
+});
+
+it("propagates an uncertain probe without writing", async ({ expect }) => {
+  const { ctx, writes } = fakeContext({ probeError: true });
+  await expect(routes.object.apply(ctx, { spec: managedSpec })).rejects.toThrow(
+    /remote inspection failed/,
+  );
+  expect(writes).toHaveLength(0);
+});
+
+it("the remote helper rejects aliases and symlinks and verifies exact removal", async ({
+  expect,
+}) => {
+  const temp = await mkdtemp(join(filesRoot, ".file-test-"));
+  const dir = await realpath(temp);
+  const filePath = join(dir, "target");
+  const script = new URL("./file-operation.py", import.meta.url).pathname;
+  const run = (action: string, path: string, identity = "", input = "") => {
+    const result = spawnSync("python3", [script], {
+      env: {
+        ...process.env,
+        ACTION: action,
+        FILE_PATH: path,
+        IDENTITY: identity,
+        MODE: "0600",
+        OWNER: String(process.getuid!()),
+        GROUP: String(process.getgid!()),
+      },
+      input,
+      encoding: "utf8",
+    });
+    if (result.status !== 0)
+      throw new Error(result.stderr, { cause: result.error });
+    return JSON.parse(result.stdout);
+  };
+  try {
+    await symlink(filePath, join(dir, "alias"));
+    await symlink(dir, join(dir, "parent"));
+    expect(run("probe", `${dir}/./target`)).toMatchObject({
+      outcome: "blocked",
+    });
+    expect(run("probe", join(dir, "alias"))).toMatchObject({
+      outcome: "blocked",
+    });
+    expect(run("probe", join(dir, "parent", "target"))).toMatchObject({
+      outcome: "blocked",
+    });
+    expect(run("remove", filePath)).toEqual({ outcome: "alreadyAbsent" });
+    const created = run("write", filePath, "", "new contents");
+    expect(await readFile(filePath, "utf8")).toBe("new contents");
+    expect(run("write", filePath, "", "cannot overwrite")).toMatchObject({
+      outcome: "blocked",
+    });
+    await writeFile(filePath, "changed");
+    expect(run("remove", filePath, created.file.identity)).toMatchObject({
+      outcome: "blocked",
+    });
+    const current = run("probe", filePath);
+    expect(run("remove", filePath, current.file.identity)).toEqual({
+      outcome: "removed",
+    });
+    expect(run("probe", filePath)).toEqual({ file: null });
+  } finally {
+    await rm(temp, { force: true, recursive: true });
+  }
 });

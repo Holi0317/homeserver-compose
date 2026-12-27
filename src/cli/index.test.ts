@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { runLabCli } from "./index.ts";
 
 interface RecordedRequest {
@@ -119,6 +119,127 @@ it("workflow --send and --wait are mutually exclusive", async ({ expect }) => {
   expect(code).toBe(1);
   expect(called).toBe(false);
   expect(io.stderr.join("")).toMatch(/mutually exclusive/);
+});
+
+it.each([
+  { operation: "status", options: [], body: {} },
+  {
+    operation: "prune",
+    options: ["--generation", "0"],
+    body: { generation: 0 },
+  },
+  {
+    operation: "destroy",
+    options: ["--generation", "23", "--confirm", "AppCaddy/child"],
+    body: { generation: 23, confirm: "AppCaddy/child" },
+  },
+  {
+    operation: "forget",
+    options: [
+      "File",
+      "/srv/data",
+      "--generation",
+      "23",
+      "--reason",
+      "Retain manual artifact",
+    ],
+    body: {
+      model: "File",
+      key: "/srv/data",
+      generation: 23,
+      reason: "Retain manual artifact",
+    },
+  },
+])(
+  "workflow $operation calls the exact owner and prints JSON",
+  async ({ operation, options, body }) => {
+    const requests: RecordedRequest[] = [];
+    const result = { generation: 23, pending: [] };
+    const io = dependencies(async (input, init) => {
+      requests.push({ input, init });
+      return Response.json(result);
+    });
+    const code = await runLabCli(
+      [
+        "workflow",
+        operation,
+        "AppCaddy/child",
+        ...options,
+        "--ingress-url",
+        "http://restate.test:8080",
+      ],
+      io.overrides,
+    );
+
+    expect(code).toBe(0);
+    expect(requests).toHaveLength(1);
+    expect(String(requests[0]?.input)).toBe(
+      `http://restate.test:8080/restate/call/WorkflowOwner/AppCaddy%2Fchild/${operation}`,
+    );
+    expect(requests[0]?.init?.method).toBe("POST");
+    expect(JSON.parse(String(requests[0]?.init?.body))).toEqual(body);
+    expect(JSON.parse(io.stdout.join(""))).toEqual(result);
+    expect(io.stderr).toEqual([]);
+  },
+);
+
+it.each(["", " ", "-1", "1.5", "1e2", "0x10", "12x", "9007199254740992"])(
+  "workflow prune rejects invalid generation %j without a request",
+  async (generation) => {
+    const fetcher = vi.fn<typeof fetch>();
+    const io = dependencies(fetcher);
+    const code = await runLabCli(
+      ["workflow", "prune", "AppCaddy", "--generation", generation],
+      io.overrides,
+    );
+
+    expect(code).toBe(1);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(io.stderr.join("")).toMatch(/nonnegative safe integer/);
+  },
+);
+
+it.each([
+  {
+    args: ["prune", "AppCaddy"],
+    error: /required option '--generation/,
+  },
+  {
+    args: ["prune", "AppCaddy", "--generation", "1", "--input", "{}"],
+    error: /Unknown option '--input'/,
+  },
+  {
+    args: ["destroy", "AppCaddy", "--generation", "1"],
+    error: /required option '--confirm/,
+  },
+  {
+    args: ["destroy", "AppCaddy", "--generation", "1", "--confirm", "appcaddy"],
+    error: /--confirm must exactly match the workflow name/,
+  },
+])("workflow rejects $args without a request", async ({ args, error }) => {
+  const fetcher = vi.fn<typeof fetch>();
+  const io = dependencies(fetcher);
+  const code = await runLabCli(["workflow", ...args], io.overrides);
+
+  expect(code).toBe(1);
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(io.stderr.join("")).toMatch(error);
+});
+
+it("workflow prune reports a stale generation without fetching a new one", async () => {
+  const fetcher = vi.fn<typeof fetch>(async () =>
+    Response.json({ message: "Stale generation" }, { status: 409 }),
+  );
+  const io = dependencies(fetcher);
+  const code = await runLabCli(
+    ["workflow", "prune", "AppCaddy", "--generation", "3"],
+    io.overrides,
+  );
+
+  expect(code).toBe(1);
+  expect(fetcher).toHaveBeenCalledTimes(1);
+  expect(io.stdout).toEqual([]);
+  expect(io.stderr.join("")).toMatch(/HTTP 409.*Stale generation/);
 });
 
 it("runs safely quotes service filters and parses SQL rows", async ({
