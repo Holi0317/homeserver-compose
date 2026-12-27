@@ -1,6 +1,5 @@
-import { expect, it, vi } from "vitest";
-import { onePassword } from "./onepassword.ts";
-import { SecretRefSchema } from "./store.ts";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { SecretRefSchema, type SecretStore } from "./store.ts";
 
 type CliError = Error & { code?: string | number; killed?: boolean };
 const { execFile } = vi.hoisted(() => ({
@@ -9,7 +8,7 @@ const { execFile } = vi.hoisted(() => ({
       (
         binary: string,
         args: string[],
-        options: unknown,
+        options: { env: NodeJS.ProcessEnv },
         callback: (
           error: CliError | null,
           stdout: string,
@@ -21,17 +20,41 @@ const { execFile } = vi.hoisted(() => ({
 vi.mock("node:child_process", () => ({ execFile }));
 
 const ref = "valkey/admin-password";
+let onePassword: SecretStore;
+
+async function loadAdapter() {
+  // Reload after stubbing the environment: the adapter consumes it at import.
+  vi.resetModules();
+  return (await import("./onepassword.ts")).onePassword;
+}
+
+beforeEach(async () => {
+  vi.stubEnv("OP_SERVICE_ACCOUNT_TOKEN", "fake-service-account-token");
+  vi.stubEnv("OP_SESSION_example", "fake-personal-session");
+  vi.stubEnv("OP_CONNECT_HOST", "https://example.invalid");
+  vi.stubEnv("OP_CONNECT_TOKEN", "fake-connect-token");
+  onePassword = await loadAdapter();
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+});
 
 function answer(
   error: CliError | null,
   stdout: string,
   title = "valkey.admin-password",
 ) {
-  execFile.mockImplementationOnce((binary, args, _options, callback) => {
+  execFile.mockImplementationOnce((binary, args, options, callback) => {
     expect([binary, args]).toEqual([
       "op",
       ["read", "--", `op://homelab/${title}/password`],
     ]);
+    expect(options.env).toEqual({
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      OP_SERVICE_ACCOUNT_TOKEN: "fake-service-account-token",
+    });
     callback(error, stdout, "fake-secret-in-stderr");
   });
 }
@@ -42,6 +65,23 @@ it("resolves the password field and removes only the CLI terminator", async ({
   answer(null, " line one\nline two \r\n");
   await expect(onePassword.resolve(ref)).resolves.toBe(" line one\nline two ");
 });
+
+it("removes the token from the worker environment", () => {
+  expect(process.env.OP_SERVICE_ACCOUNT_TOKEN).toBeUndefined();
+});
+
+it.each([undefined, "   "])(
+  "fails before invoking op when the service account token is %j",
+  async (token) => {
+    vi.stubEnv("OP_SERVICE_ACCOUNT_TOKEN", token);
+    const store = await loadAdapter();
+    const calls = execFile.mock.calls.length;
+    await expect(store.resolve(ref)).rejects.toThrow(
+      "1Password service account token is required",
+    );
+    expect(execFile.mock.calls).toHaveLength(calls);
+  },
+);
 
 it("verifies readability without returning the secret", async ({ expect }) => {
   answer(null, "fake-secret-in-stdout\n");

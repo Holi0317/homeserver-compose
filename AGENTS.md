@@ -22,3 +22,8 @@ in typescript and restate.
   stdin.
 - See `design/remote-execution.md` for the transport rules and the full
   mapping.
+
+# Secrets
+
+Do not read `mise.local.toml` or `OP_SERVICE_ACCOUNT_TOKEN` env. You can use it
+but never leak it to transcript.

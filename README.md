@@ -121,6 +121,11 @@ pitchfork start restate worker    # start local control plane
 pnpm test && pnpm typecheck && pnpm lint && pnpm format:check
 ```
 
+For local secret reads, set `OP_SERVICE_ACCOUNT_TOKEN` under `[env]` in your
+untracked `mise.local.toml` and restart the Pitchfork worker. Use a service
+account scoped to the `homelab` vault. The worker does not fall back to your
+personal 1Password session when the token is missing.
+
 ## Restate CLI
 
 Use the TypeScript CLI to invoke migrated Restate model handlers and workflows,

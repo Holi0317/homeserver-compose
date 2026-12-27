@@ -16,3 +16,4 @@ ready_cmd = "curl -fsS --http2-prior-knowledge -o /dev/null http://localhost:908
 depends = ["restate"]
 retry = 3
 port = [9080]
+mise = true
