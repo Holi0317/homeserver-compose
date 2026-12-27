@@ -420,18 +420,9 @@ it("runs versioned cleanup against disposable files on real Restate", async ({
       retiring: "prune",
       pending: [{ key: "interrupted" }],
     });
+    // Restate kills awaited child calls with their parent. Prune recovery
+    // below verifies the interrupted child released the file object.
     await cli("kill", dispatched.invocationId);
-    const modelInvocations = await queryRows(
-      fetch,
-      adminUrl,
-      `SELECT id, status FROM sys_invocation WHERE target = 'DisposableFile/interrupted/destroyManaged'`,
-    );
-    for (const row of modelInvocations as Array<{
-      id: string;
-      status: string;
-    }>) {
-      if (row.status !== "completed") await cli("kill", row.id);
-    }
     expect(
       await cli(
         "workflow",
