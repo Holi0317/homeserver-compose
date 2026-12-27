@@ -11,8 +11,12 @@ import {
 import type { DestroyResult } from "../../runtime/ownership.ts";
 import { SecretRefSchema, secretStore } from "../../secrets/store.ts";
 import { resolveSecretTemplate } from "../../template/render.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
+import {
+  parseUnblockedResult,
+  RemoteBlockedResultSchema,
+} from "../remote-result.ts";
 import { sshTarget, type SshExecArgs } from "../ssh/service.ts";
+import { resolveSshPin } from "../ssh/target.ts";
 import { readRepoFile, RepoFilePathSchema } from "./repo-file.ts";
 /**
  * File resource kind: converge a file's content on the host. Replaces the
@@ -48,12 +52,8 @@ const writeResult = z.strictObject({
 const identityResult = writeResult.extend({
   file: writeResult.shape.file.nullable(),
 });
-const blockedResult = z.strictObject({
-  outcome: z.literal("blocked"),
-  reason: z.string(),
-});
 const removeResult = z.union([
-  blockedResult,
+  RemoteBlockedResultSchema,
   z.strictObject({ outcome: z.enum(["removed", "alreadyAbsent"]) }),
 ]);
 const cleanupSpec = z.strictObject({
@@ -73,30 +73,6 @@ function command(
     expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   };
-}
-
-function readResult<T extends z.ZodType>(
-  schema: T,
-  stdout: string,
-): z.output<T> {
-  const result: unknown = JSON.parse(stdout);
-  const blocked = blockedResult.safeParse(result);
-  if (blocked.success) throw new TerminalError(blocked.data.reason);
-  return schema.parse(result);
-}
-
-async function resolveTarget(ctx: ModelContext, profile?: string) {
-  return await ctx.run("resolve-file-target", () => {
-    try {
-      const ssh = profile ?? sshProfileRegistry.defaultName();
-      return {
-        ssh,
-        fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
-      };
-    } catch (error) {
-      throw new TerminalError(modelErrorMessage(error));
-    }
-  });
 }
 
 const fileMetadataSchema = z.strictObject({
@@ -187,7 +163,7 @@ async function probe(
   const result = await sshTarget(ctx, spec.ssh).exec(
     command(key, spec.fingerprint, "probe"),
   );
-  return readResult(probeResult, result.stdout).file;
+  return parseUnblockedResult(probeResult, result.stdout).file;
 }
 
 function matches(
@@ -210,7 +186,9 @@ export async function identifyFile(
   const result = await sshTarget(ctx, spec.ssh).exec(
     command(key, spec.fingerprint, "identify"),
   );
-  return readResult(identityResult, result.stdout).file?.identity ?? null;
+  return (
+    parseUnblockedResult(identityResult, result.stdout).file?.identity ?? null
+  );
 }
 
 export async function removeFile(
@@ -230,7 +208,7 @@ export const file = defineModel({
   name: "File",
   spec: FileSpecSchema,
   resolveSpec: async (ctx, spec) => {
-    const target = await resolveTarget(ctx, spec.ssh);
+    const target = await resolveSshPin(ctx, "resolve-file-target", spec.ssh);
     if (
       spec.expectedHostKeyFingerprint !== undefined &&
       spec.expectedHostKeyFingerprint !== target.fingerprint
@@ -330,7 +308,7 @@ export const file = defineModel({
           secretReferences: spec.secretReferences,
         },
       });
-      const { file } = readResult(writeResult, result.stdout);
+      const { file } = parseUnblockedResult(writeResult, result.stdout);
       const observed = await probe(ctx, key, spec);
       if (observed?.digest !== wanted || observed.identity !== file.identity) {
         throw new Error(`File ${key} did not match the uploaded file`);

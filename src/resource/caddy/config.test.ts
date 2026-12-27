@@ -28,7 +28,7 @@ const beta = {
 };
 const routes = modelRoutes(caddyIngress).object;
 
-function fakeContext() {
+function fakeContext(systemctlOutput?: string) {
   const state = new Map<string, unknown>();
   const files = new Map<string, { content: string; identity: string }>();
   const commands: string[][] = [];
@@ -102,7 +102,9 @@ function fakeContext() {
                 : { ...artifact, identity: `1:${version++}:1` },
             );
           } else if (args[0] === "systemctl" && args[1] === "show") {
-            stdout = `LoadState=loaded\nActiveState=${running ? "active" : "inactive"}\n`;
+            stdout =
+              systemctlOutput ??
+              `LoadState=loaded\nActiveState=${running ? "active" : "inactive"}\n`;
           } else if (
             args[0] === "systemctl" &&
             args[1] === "reload" &&
@@ -175,6 +177,17 @@ async function boot(host: ReturnType<typeof fakeContext>) {
   host.start();
   await routes.finish(host.ctx);
 }
+
+it.for([
+  "LoadState=loaded&ActiveState=active\n",
+  "LoadState=loaded\nActiveState=%61ctive\n",
+  "LoadState=not-found\nLoadState=loaded\nActiveState=active\n",
+])("rejects invalid systemctl states (%j)", async (stdout, { expect }) => {
+  const { ctx } = fakeContext(stdout);
+  await expect(
+    routes.apply(ctx, { spec: { configDirectory: directory } }),
+  ).rejects.toThrow(/Could not verify the state/);
+});
 
 it("does not seed app sites on a fresh deployment; removing one preserves the other", async ({
   expect,

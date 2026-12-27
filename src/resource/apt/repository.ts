@@ -8,8 +8,8 @@ import {
   identifyFile,
   removeFile,
 } from "../file/service.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { resolveSshPin } from "../ssh/target.ts";
 
 /**
  * Apt repository resource kind: converge one apt source in
@@ -236,17 +236,11 @@ export const aptRepository = defineModel({
         "APT repository key must match the source list name",
       );
     }
-    const target = await ctx.run("resolve-apt-repository-target", () => {
-      try {
-        const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
-        return {
-          ssh,
-          fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
-        };
-      } catch (error) {
-        throw new TerminalError(modelErrorMessage(error));
-      }
-    });
+    const target = await resolveSshPin(
+      ctx,
+      "resolve-apt-repository-target",
+      spec.ssh,
+    );
     return { ...spec, ...target };
   },
   snapshotSpec: ({ fingerprint: _fingerprint, ...spec }) => spec,

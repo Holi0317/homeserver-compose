@@ -5,12 +5,12 @@ import {
   type ExclusiveHandlerContext,
   type ModelContext,
 } from "../../runtime/model.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
 import {
   sshTarget,
   type SshExecResult,
   type SshTarget,
 } from "../ssh/service.ts";
+import { configuredSshProfile } from "../ssh/target.ts";
 
 export const PostgresTargetSpecSchema = z.strictObject({
   /** Name of the SSH connection profile. */
@@ -35,8 +35,7 @@ export async function resolvePostgresTarget(
 ): Promise<ResolvedPostgresTarget> {
   return await ctx.run("resolve-postgres-target", () => {
     try {
-      const name = ssh ?? sshProfileRegistry.defaultName();
-      const profile = sshProfileRegistry.resolve(name);
+      const { ssh: name, profile } = configuredSshProfile(ssh);
       return {
         ssh: name,
         fingerprint: profile.hostKeyFingerprint,

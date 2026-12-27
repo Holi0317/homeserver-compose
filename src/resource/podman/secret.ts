@@ -4,8 +4,12 @@ import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import type { DestroyResult } from "../../runtime/ownership.ts";
 import { SecretRefSchema, verifySecretRef } from "../../secrets/store.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
+import {
+  parseUnblockedResult,
+  RemoteBlockedResultSchema,
+} from "../remote-result.ts";
 import { sshTarget, type SshExecArgs } from "../ssh/service.ts";
+import { resolveSshPin } from "../ssh/target.ts";
 
 /**
  * Podman secret resource kind. Port of the swamp-era
@@ -36,12 +40,8 @@ const appliedSchema = z.strictObject({
   secretId: secretIdSchema,
   created: z.boolean(),
 });
-const blockedSchema = z.strictObject({
-  outcome: z.literal("blocked"),
-  reason: z.string(),
-});
 const removalSchema = z.union([
-  blockedSchema,
+  RemoteBlockedResultSchema,
   z.strictObject({ outcome: z.enum(["removed", "alreadyAbsent"]) }),
 ]);
 
@@ -81,10 +81,7 @@ async function probe(
   );
   if (result.exitCode !== 0)
     throw new Error(`Podman secret probe failed: ${result.stderr.trim()}`);
-  const response: unknown = JSON.parse(result.stdout);
-  const blocked = blockedSchema.safeParse(response);
-  if (blocked.success) throw new TerminalError(blocked.data.reason);
-  return probeSchema.parse(response);
+  return parseUnblockedResult(probeSchema, result.stdout);
 }
 
 async function remove(
@@ -131,17 +128,11 @@ export const podmanSecret = defineModel({
   name: "PodmanSecret",
   spec: PodmanSecretSpecSchema,
   resolveSpec: async (ctx, spec) => {
-    const target = await ctx.run("resolve-podman-secret-host", () => {
-      try {
-        const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
-        return {
-          ssh,
-          fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
-        };
-      } catch (error) {
-        throw new TerminalError(modelErrorMessage(error));
-      }
-    });
+    const target = await resolveSshPin(
+      ctx,
+      "resolve-podman-secret-host",
+      spec.ssh,
+    );
     return {
       ...spec,
       ...target,
@@ -184,10 +175,7 @@ export const podmanSecret = defineModel({
       });
       if (result.exitCode !== 0)
         throw new Error("Podman secret creation could not be confirmed");
-      const response: unknown = JSON.parse(result.stdout);
-      const blocked = blockedSchema.safeParse(response);
-      if (blocked.success) throw new TerminalError(blocked.data.reason);
-      return appliedSchema.parse(response);
+      return parseUnblockedResult(appliedSchema, result.stdout);
     },
   },
 

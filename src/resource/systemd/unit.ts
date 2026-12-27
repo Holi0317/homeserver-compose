@@ -3,21 +3,18 @@ import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { sha256 } from "../../checksum.ts";
-import {
-  defineModel,
-  modelErrorMessage,
-  type ModelContext,
-} from "../../runtime/model.ts";
+import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import type { DestroyResult } from "../../runtime/ownership.ts";
 import { SecretRefSchema } from "../../secrets/store.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
-import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import type { SshTarget } from "../ssh/service.ts";
+import { pinnedSshExec, resolveSshPin, type SshPin } from "../ssh/target.ts";
 import {
   file,
   FileIdentitySchema,
   identifyFile,
   removeFile,
 } from "../file/service.ts";
+import { parseSystemctlShow } from "./properties.ts";
 
 /**
  * Systemd unit resource kind: converge a unit file and manage its service.
@@ -81,10 +78,6 @@ type Layout = z.output<typeof LayoutSchema>;
 type UnitArtifacts = z.output<typeof UnitDestroySpec>;
 type UnitExec = SshTarget["exec"];
 type NetworkProof = z.output<typeof NetworkProof>;
-interface ResolvedTarget {
-  ssh: string;
-  fingerprint: string;
-}
 
 export const SystemdUnitSpecSchema = z.strictObject({
   /** Full unit content, optionally containing {{secret:name}} placeholders. */
@@ -225,31 +218,13 @@ function unitLayout(key: string, override?: string): Layout {
   };
 }
 
-async function resolveTarget(
-  ctx: ModelContext,
-  profile?: string,
-): Promise<ResolvedTarget> {
-  return await ctx.run("resolve-unit-target", () => {
-    try {
-      const ssh = profile ?? sshProfileRegistry.defaultName();
-      return {
-        ssh,
-        fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
-      };
-    } catch (error) {
-      throw new TerminalError(modelErrorMessage(error));
-    }
-  });
-}
-
-function unitExec(
-  ctx: restate.ObjectContext,
-  target: ResolvedTarget,
-): UnitExec {
-  const ssh = sshTarget(ctx, target.ssh);
-  return (args) =>
-    ssh.exec({ ...args, expectedHostKeyFingerprint: target.fingerprint });
-}
+const UnitProperties = z.object({
+  Id: z.string().optional(),
+  LoadState: z.string().min(1),
+  ActiveState: z.string().min(1),
+  UnitFileState: z.string().optional(),
+  FragmentPath: z.string().optional(),
+});
 
 async function showUnit(exec: UnitExec, service: string) {
   const result = await exec({
@@ -263,32 +238,23 @@ async function showUnit(exec: UnitExec, service: string) {
     okExitCodes: [0, 1, 4],
     timeoutSec: 60,
   });
-  const props = new Map<string, string>();
-  for (const line of result.stdout.split("\n")) {
-    const eq = line.indexOf("=");
-    if (eq > 0) props.set(line.slice(0, eq), line.slice(eq + 1));
+  const status = parseSystemctlShow(result.stdout, UnitProperties);
+  if (status.success) {
+    const {
+      Id: id,
+      LoadState: load,
+      ActiveState: active,
+      UnitFileState: enabled,
+      FragmentPath: path,
+    } = status.data;
+    const fragment = path || null;
+    if (load === "not-found" && active === "inactive" && fragment === null)
+      return null;
+    if (result.exitCode === 0 && id && path !== undefined) {
+      return { id, load, active, enabled: enabled || null, fragment };
+    }
   }
-  const load = props.get("LoadState");
-  const active = props.get("ActiveState");
-  const fragment = props.get("FragmentPath") || null;
-  if (load === "not-found" && active === "inactive" && fragment === null)
-    return null;
-  if (
-    result.exitCode !== 0 ||
-    !load ||
-    !active ||
-    !props.get("Id") ||
-    !props.has("FragmentPath")
-  ) {
-    throw new Error(`could not confirm systemd state for ${service}`);
-  }
-  return {
-    id: props.get("Id"),
-    load,
-    active,
-    enabled: props.get("UnitFileState") || null,
-    fragment,
-  };
+  throw new Error(`could not confirm systemd state for ${service}`);
 }
 
 const LinkResult = z.union([
@@ -461,7 +427,7 @@ function requireNetworkCheck(result: NetworkResult) {
     throw new Error("could not verify Quadlet network state");
 }
 
-function fileSpec(spec: SystemdUnitSpec & ResolvedTarget, content: string) {
+function fileSpec(spec: SystemdUnitSpec & SshPin, content: string) {
   return {
     ssh: spec.ssh,
     expectedHostKeyFingerprint: spec.fingerprint,
@@ -475,7 +441,7 @@ function fileSpec(spec: SystemdUnitSpec & ResolvedTarget, content: string) {
 
 async function retireUnit(
   ctx: restate.ObjectContext,
-  target: ResolvedTarget,
+  target: SshPin,
   artifacts: Layout & {
     identity: string | null;
     links: Link[];
@@ -495,7 +461,7 @@ async function retireUnit(
   if (current !== null && current !== identity) {
     return { outcome: "blocked", reason: "unit source incarnation changed" };
   }
-  const exec = unitExec(ctx, target);
+  const exec = pinnedSshExec(ctx, target);
   const running = await showUnit(exec, service);
   if (running && (running.id !== service || running.fragment !== fragment)) {
     return {
@@ -586,7 +552,7 @@ export const systemdUnit = defineModel({
   spec: SystemdUnitSpecSchema,
   resolveSpec: async (ctx, spec) => ({
     ...spec,
-    ...(await resolveTarget(ctx, spec.ssh)),
+    ...(await resolveSshPin(ctx, "resolve-unit-target", spec.ssh)),
   }),
   snapshotSpec: (spec) => {
     const { content, fingerprint: _fingerprint, ...safeSpec } = spec;
@@ -600,7 +566,7 @@ export const systemdUnit = defineModel({
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<UnitRefreshResult> => {
       const layout = unitLayout(key, spec.serviceUnit);
-      const exec = unitExec(ctx, spec);
+      const exec = pinnedSshExec(ctx, spec);
       const source =
         spec.content === undefined
           ? undefined
@@ -674,7 +640,7 @@ export const systemdUnit = defineModel({
     }): Promise<UnitApplyResult> => {
       const { action, force } = args;
       const layout = unitLayout(key, spec.serviceUnit);
-      const exec = unitExec(ctx, spec);
+      const exec = pinnedSshExec(ctx, spec);
       const previous =
         managedBinding === undefined
           ? undefined
@@ -828,7 +794,7 @@ export const systemdUnit = defineModel({
             `/etc/systemd/system/${wantedBy}.wants/${layout.service}`,
         ),
       );
-      const links = (await readLinks(unitExec(ctx, spec), layout)).filter(
+      const links = (await readLinks(pinnedSshExec(ctx, spec), layout)).filter(
         (link) => declared.has(link.path) && link.target === layout.fragment,
       );
       const result = await retireUnit(ctx, spec, {
@@ -862,7 +828,7 @@ export const systemdUnit = defineModel({
       if (identity !== null && identity !== destroySpec.identity) {
         throw new TerminalError("unit source incarnation changed");
       }
-      const exec = unitExec(ctx, spec);
+      const exec = pinnedSshExec(ctx, spec);
       if (destroySpec.network)
         requireNetworkCheck(
           await networkOperation(

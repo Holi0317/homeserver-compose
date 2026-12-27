@@ -1,8 +1,8 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { configuredSshProfile } from "../ssh/target.ts";
 
 /**
  * Apt packages resource kind: converge a set of deb packages as installed on
@@ -100,12 +100,8 @@ export const aptPackages = defineModel({
       "resolve-apt-target",
       () => {
         try {
-          const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
-          return {
-            ssh,
-            hostKeyFingerprint:
-              sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
-          };
+          const { ssh, profile } = configuredSshProfile(spec.ssh);
+          return { ssh, hostKeyFingerprint: profile.hostKeyFingerprint };
         } catch (error) {
           throw new TerminalError(modelErrorMessage(error));
         }

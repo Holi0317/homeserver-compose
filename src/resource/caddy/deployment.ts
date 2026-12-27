@@ -1,11 +1,12 @@
 import { posix } from "node:path";
 import { TerminalError, type ObjectContext } from "@restatedev/restate-sdk";
-import type * as z from "zod";
+import * as z from "zod";
 import { digestFromShaOutput, sha256 } from "../../checksum.ts";
 import type { ModelContext } from "../../runtime/model.ts";
 import { file, identifyFile, removeFile } from "../file/service.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
-import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import type { SshTarget } from "../ssh/service.ts";
+import { configuredSshProfile, pinnedSshExec } from "../ssh/target.ts";
+import { parseSystemctlShow } from "../systemd/properties.ts";
 import { renderInventory } from "./render.ts";
 import type { ConfigGlobalArgumentsSchema, Inventory } from "./schema.ts";
 
@@ -26,20 +27,14 @@ export async function resolveBase(
   spec: BaseSpec,
 ): Promise<BoundBase> {
   return await ctx.run("resolve-ingress-target", () => {
-    const ssh = spec.ssh ?? sshProfileRegistry.defaultName();
+    const { ssh, profile } = configuredSshProfile(spec.ssh);
     return {
       ...spec,
       ssh,
       configDirectory: posix.resolve(spec.configDirectory),
-      fingerprint: sshProfileRegistry.resolve(ssh).hostKeyFingerprint,
+      fingerprint: profile.hostKeyFingerprint,
     };
   });
-}
-
-export function ingressExec(ctx: ObjectContext, base: BoundBase): Exec {
-  const target = sshTarget(ctx, base.ssh);
-  return (input) =>
-    target.exec({ ...input, expectedHostKeyFingerprint: base.fingerprint });
 }
 
 export function paths(base: BoundBase) {
@@ -70,10 +65,12 @@ export async function inspectConfig(
 ): Promise<Artifact | null> {
   const identity = await identifyFile(ctx, path, base);
   if (identity === null) return null;
-  const result = await ingressExec(
+  const result = await pinnedSshExec(
     ctx,
     base,
-  )({ command: ["sha256sum", "--", path] });
+  )({
+    command: ["sha256sum", "--", path],
+  });
   const digest = digestFromShaOutput(result.stdout);
   if (digest === null || (await identifyFile(ctx, path, base)) !== identity) {
     throw new TerminalError(
@@ -82,6 +79,11 @@ export async function inspectConfig(
   }
   return { path, identity, digest };
 }
+
+const CaddyUnitProperties = z.object({
+  LoadState: z.enum(["loaded", "not-found"]),
+  ActiveState: z.enum(["active", "inactive", "failed"]),
+});
 
 export async function caddyRunning(
   exec: Exec,
@@ -97,17 +99,12 @@ export async function caddyRunning(
     ],
     okExitCodes: [0, 1],
   });
-  const values = new URLSearchParams(
-    result.stdout.trim().replaceAll("\n", "&"),
-  );
-  const load = values.get("LoadState");
-  const active = values.get("ActiveState");
-  if (load === "loaded" && active === "active") return true;
-  if (
-    (load === "not-found" || load === "loaded") &&
-    (active === "inactive" || active === "failed")
-  )
-    return false;
+  const status = parseSystemctlShow(result.stdout, CaddyUnitProperties);
+  if (status.success) {
+    const { LoadState: load, ActiveState: active } = status.data;
+    if (active !== "active") return false;
+    if (load === "loaded") return true;
+  }
   throw new TerminalError(`Could not verify the state of ${base.serviceName}`);
 }
 
@@ -130,7 +127,7 @@ export async function withCandidate<T>(
   candidate: Candidate,
   activate: (file: Artifact) => Promise<T>,
 ): Promise<T> {
-  const exec = ingressExec(ctx, base);
+  const exec = pinnedSshExec(ctx, base);
   const { candidate: path } = paths(base);
   await exec({
     command: [
@@ -218,7 +215,7 @@ export async function activateConfig(
   before: Artifact | null,
   running: boolean,
 ) {
-  const exec = ingressExec(ctx, base);
+  const exec = pinnedSshExec(ctx, base);
   const { active, backup } = paths(base);
   const live = await inspectConfig(ctx, base, active);
   if (live?.identity !== before?.identity || live?.digest !== before?.digest) {

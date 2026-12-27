@@ -1,8 +1,8 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import type { ExclusiveHandlerContext } from "../../runtime/model.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
 import { sshTarget } from "../ssh/service.ts";
+import { configuredSshProfile } from "../ssh/target.ts";
 
 /** Valkey ACLs are managed over the container-local Unix socket. */
 
@@ -32,9 +32,10 @@ export async function resolveValkeyTarget(
 ): Promise<ResolvedValkeyTarget> {
   return await ctx.run("resolve-valkey-target", () => {
     try {
-      const ssh = profile ?? sshProfileRegistry.defaultName();
-      const { hostKeyFingerprint, user, sudo } =
-        sshProfileRegistry.resolve(ssh);
+      const {
+        ssh,
+        profile: { hostKeyFingerprint, user, sudo },
+      } = configuredSshProfile(profile);
       return {
         ssh,
         hostKeyFingerprint,
