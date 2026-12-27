@@ -110,6 +110,27 @@ endpoint to receive logout tokens); and the local vault-backed `admin`
 account stays the recovery login (`isExternallySynced` false, unaffected by
 Zitadel role changes).
 
+### OIDC client secret publication
+
+Confidential OIDC apps can declare `clientSecretDestination`. A newly created
+app publishes its secret to a dedicated 1Password Login item in `homelab`
+before apply returns. The item is bound to the Zitadel app ID by its
+`username` field. Apply refuses to overwrite an occupied destination
+or proceed with an existing app whose item is missing or bound to another
+app. Refresh checks the binding, not whether Zitadel still accepts the password.
+
+Jellyfin uses `homelab/jellyfin.oidc-client-secret/password`. For an existing
+deployment, copy the current credential into that item and set the
+Login item's username to the existing Zitadel app ID before applying Jellyfin.
+Keep the old item until sign-in is verified. This copy does not rotate the
+credential.
+
+If Zitadel creates an app but publication fails, first check whether the
+item was saved despite the error. If it wasn't and the current secret is
+available, restore it with the app ID. Otherwise schedule an explicit
+rotation in Zitadel, store the new secret with the same app ID, then apply
+and restart consumers as needed. Retrying apply never rotates the secret.
+
 ## Managed resources
 
 `models/apps/zitadel/` contains the role, database, protected state directory,

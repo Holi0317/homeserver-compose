@@ -7,6 +7,15 @@ import { zitadelOidcApp } from "./oidc-app.ts";
 import { zitadelProject } from "./project.ts";
 import { zitadelRole } from "./role.ts";
 
+const store = vi.hoisted(() => ({
+  hasOidcSecret: vi.fn(),
+  oidcDestinationVacant: vi.fn(),
+  publishOidcSecret: vi.fn(),
+}));
+vi.mock("../../secrets/onepassword.ts", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  ...store,
+}));
 const transports = vi.hoisted(() => new WeakMap());
 vi.mock("./api.ts", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -392,3 +401,74 @@ it("guards OIDC project and app scope without capturing the newly issued credent
   ).resolves.toMatchObject({ outcome: "blocked" });
   expect(api.calls).toHaveBeenCalledTimes(count);
 });
+
+it.each(["success", "lost-response", "failed-write", "occupied"] as const)(
+  "handles OIDC publication: %s",
+  async (outcome) => {
+    const destination = "example/oidc-client-secret";
+    const spec = { ...oidcSpec, clientSecretDestination: destination };
+    let live: Json | null = null;
+    let published = false;
+    store.oidcDestinationVacant
+      .mockReset()
+      .mockResolvedValue(outcome !== "occupied");
+    store.hasOidcSecret.mockReset().mockImplementation(async () => published);
+    store.publishOidcSecret.mockReset().mockImplementation(async () => {
+      published = outcome !== "failed-write";
+      if (outcome !== "success") throw new Error("vault write failed");
+    });
+    const api = fakeApi((call) => {
+      if (call.path === "/projects/200") return { project: projectRow };
+      if (call.path === "/projects/200/apps/_search")
+        return { result: live ? [live] : [] };
+      if (call.path === "/projects/200/apps/oidc" && call.method === "POST") {
+        live = {
+          id: "500",
+          name: spec.name,
+          details: { resourceOwner: org },
+          oidcConfig: { ...call.body, clientId: "500@Example" },
+        };
+        return { appId: "500", clientSecret: "new-provider-secret" };
+      }
+      if (call.path === "/projects/200/apps/500") return { app: live };
+      return unexpected(call);
+    });
+    const first = oidc.applyManaged(api.ctx, request(spec));
+    if (outcome === "occupied") {
+      await expect(first).rejects.toThrow(/destination is occupied/);
+      expect(store.publishOidcSecret).not.toHaveBeenCalled();
+      expect(
+        api.calls.mock.calls.filter(
+          ([call]) => call.method === "POST" && call.path.endsWith("/oidc"),
+        ),
+      ).toHaveLength(0);
+      return;
+    }
+    if (outcome === "success") {
+      await expect(first).resolves.toMatchObject({
+        converged: true,
+        result: { changed: true },
+      });
+    } else {
+      await expect(first).rejects.toThrow(/vault write failed/);
+    }
+    const claim = await oidc.ownershipStatus(api.ctx);
+    const retry = oidc.applyManaged(api.ctx, request(spec, claim?.version));
+    if (outcome === "failed-write") {
+      await expect(retry).rejects.toThrow(/recover the credential explicitly/);
+    } else {
+      await expect(retry).resolves.toMatchObject({
+        converged: true,
+        result: { changed: false },
+      });
+    }
+    expect(store.publishOidcSecret).toHaveBeenCalledExactlyOnceWith(
+      destination,
+      "500",
+      "new-provider-secret",
+    );
+    expect(
+      JSON.stringify([...api.journal, ...api.state.values()]),
+    ).not.toContain("new-provider-secret");
+  },
+);

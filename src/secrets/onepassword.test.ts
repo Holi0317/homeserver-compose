@@ -14,7 +14,7 @@ const { execFile } = vi.hoisted(() => ({
           stdout: string,
           stderr: string,
         ) => void,
-      ) => void
+      ) => { stdin: { on: () => void; end: (input: string) => void } } | void
     >(),
 }));
 vi.mock("node:child_process", () => ({ execFile }));
@@ -25,7 +25,7 @@ let onePassword: SecretStore;
 async function loadAdapter() {
   // Reload after stubbing the environment: the adapter consumes it at import.
   vi.resetModules();
-  return (await import("./onepassword.ts")).onePassword;
+  return await import("./onepassword.ts");
 }
 
 beforeEach(async () => {
@@ -33,7 +33,7 @@ beforeEach(async () => {
   vi.stubEnv("OP_SESSION_example", "fake-personal-session");
   vi.stubEnv("OP_CONNECT_HOST", "https://example.invalid");
   vi.stubEnv("OP_CONNECT_TOKEN", "fake-connect-token");
-  onePassword = await loadAdapter();
+  ({ onePassword } = await loadAdapter());
 });
 
 afterEach(() => {
@@ -74,7 +74,7 @@ it.each([undefined, "   "])(
   "fails before invoking op when the service account token is %j",
   async (token) => {
     vi.stubEnv("OP_SERVICE_ACCOUNT_TOKEN", token);
-    const store = await loadAdapter();
+    const { onePassword: store } = await loadAdapter();
     const calls = execFile.mock.calls.length;
     await expect(store.resolve(ref)).rejects.toThrow(
       "1Password service account token is required",
@@ -105,16 +105,58 @@ it.each([
 it.each([
   ["postgres/nextcloud/password", "postgres.nextcloud.password"],
   ["postgres/nextcloud-password", "postgres.nextcloud-password"],
-  [
-    "jellyfin/oidc-client-secret",
-    "holi0317-zitadel-oidc-app-c2306758-6382-479a-a427-46e57eca51b7-apply-credential-credential-clientSecret",
-  ],
+  ["jellyfin/oidc-client-secret", "jellyfin.oidc-client-secret"],
 ])("resolves %s to its existing item", async (name, title) => {
   answer(null, "fake-secret\n", title);
   await expect(onePassword.resolve(SecretRefSchema.parse(name))).resolves.toBe(
     "fake-secret",
   );
 });
+
+it("publishes only to homelab and sends the credential over stdin", async () => {
+  const { publishOidcSecret } = await loadAdapterWithToken();
+  const end = vi.fn();
+  execFile.mockImplementationOnce((binary, args, _options, callback) => {
+    expect(binary).toBe("/bin/sh");
+    expect(args.slice(3)).toEqual([
+      "item",
+      "create",
+      "-",
+      "--vault",
+      "homelab",
+      "--format=json",
+    ]);
+    return {
+      stdin: {
+        on: () => undefined,
+        end: (input) => {
+          end(JSON.parse(input));
+          callback(null, "fake-provider-response", "");
+        },
+      },
+    };
+  });
+  await expect(
+    publishOidcSecret("jellyfin/oidc-client-secret", "500", "sensitive-value"),
+  ).resolves.toBeUndefined();
+  expect(end).toHaveBeenCalledWith(
+    expect.objectContaining({
+      title: "jellyfin.oidc-client-secret",
+      fields: expect.arrayContaining([
+        expect.objectContaining({
+          label: "password",
+          value: "sensitive-value",
+        }),
+        expect.objectContaining({ label: "username", value: "500" }),
+      ]),
+    }),
+  );
+});
+
+function loadAdapterWithToken() {
+  vi.stubEnv("OP_SERVICE_ACCOUNT_TOKEN", "fake-service-account-token");
+  return loadAdapter();
+}
 
 it.each(["item", "v2/item-1"])("accepts logical name %s", (name) => {
   expect(SecretRefSchema.parse(name)).toBe(name);

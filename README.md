@@ -84,8 +84,9 @@ Stack and decisions (POC = `lab-vwd.1`):
   such as `valkey/admin-password`: slash-separated nonempty segments of
   lowercase ASCII letters and digits, with single hyphens between alphanumeric
   groups. The 1Password adapter joins segments with dots and reads the
-  `password` field in the `homelab` vault. `jellyfin/oidc-client-secret` maps
-  to its existing legacy item title.
+  `password` field in the `homelab` vault. Name read inputs `secretRef` or
+  `…SecretRef`, and write targets `…SecretDestination` (for example,
+  `clientSecretDestination`). Both use the same logical reference format.
   Resolve inside the consuming activity; never return plaintext from `ctx.run`.
   `src/template/` renders placeholders using bindings and a resolver supplied
   by the caller; `src/secrets/` owns logical references and provider access.

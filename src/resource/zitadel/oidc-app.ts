@@ -2,6 +2,12 @@ import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import {
+  hasOidcSecret,
+  oidcDestinationVacant,
+  publishOidcSecret,
+} from "../../secrets/onepassword.ts";
+import { SecretRefSchema } from "../../secrets/store.ts";
+import {
   ZitadelApiError,
   ZitadelTargetSchema,
   findAppByName,
@@ -35,6 +41,8 @@ export const ZitadelOidcAppSpecSchema = ZitadelTargetSchema.extend({
   name: z.string().min(1),
   appType: z.enum(["web", "spa", "native"]).default("web"),
   authMethod: z.enum(["basic", "post", "none", "jwt"]).default("basic"),
+  /** Optional destination for a newly issued confidential client secret. */
+  clientSecretDestination: SecretRefSchema.optional(),
   redirectUris: z.array(z.string()).default([]),
   postLogoutUris: z.array(z.string()).default([]),
   grantTypes: z
@@ -54,7 +62,16 @@ export const ZitadelOidcAppSpecSchema = ZitadelTargetSchema.extend({
   idTokenRoleAssertion: z.boolean().default(false),
   idTokenUserinfoAssertion: z.boolean().default(false),
   devMode: z.boolean().default(false),
-});
+}).refine(
+  (spec) =>
+    spec.clientSecretDestination === undefined ||
+    spec.authMethod === "basic" ||
+    spec.authMethod === "post",
+  {
+    path: ["clientSecretDestination"],
+    message: "Publishing requires Basic or Post client authentication",
+  },
+);
 
 export type ZitadelOidcAppSpec = z.input<typeof ZitadelOidcAppSpecSchema>;
 type ResolvedOidcAppSpec = z.output<typeof ZitadelOidcAppSpecSchema>;
@@ -79,6 +96,7 @@ export interface ZitadelOidcAppRefreshResult {
     devMode?: boolean;
     idTokenRoleAssertion?: boolean;
     idTokenUserinfoAssertion?: boolean;
+    credentialPublished?: boolean;
   };
 }
 
@@ -330,11 +348,19 @@ export const zitadelOidcApp = defineModel({
           appId: typeof app?.id === "string" ? app.id : null,
           name: spec.name,
           clientId: typeof oidc.clientId === "string" ? oidc.clientId : null,
+          ...(spec.clientSecretDestination === undefined
+            ? {}
+            : {
+                credentialPublished:
+                  typeof app?.id === "string" &&
+                  (await hasOidcSecret(spec.clientSecretDestination, app.id)),
+              }),
           state: app === null ? null : friendlyState(app.state),
           ...(app === null ? {} : observedOidcFriendly(oidc)),
         };
         const converged =
           app !== null &&
+          observed.credentialPublished !== false &&
           oidcDrift(desiredOidcWire(spec), observedOidcWire(oidc)).length === 0;
         return { converged, observed };
       }),
@@ -370,12 +396,24 @@ export const zitadelOidcApp = defineModel({
               "OIDC app",
             );
           }
-          if (management !== undefined && existing !== null)
+          const destination = spec.clientSecretDestination;
+          if (
+            existing !== null &&
+            (management !== undefined || destination !== undefined)
+          )
             requireId(existing.id, "OIDC app");
           const creating = existing === null;
           let changed = false;
           let appId: string;
           if (existing === null || typeof existing.id !== "string") {
+            if (
+              destination !== undefined &&
+              !(await oidcDestinationVacant(destination))
+            ) {
+              throw new TerminalError(
+                "OIDC secret destination is occupied; review it before creating the app",
+              );
+            }
             const created = await api.call({
               method: "POST",
               path: mgmt(
@@ -390,10 +428,31 @@ export const zitadelOidcApp = defineModel({
               throw new Error("Zitadel OIDC app creation returned no app ID");
             }
             appId = created.body.appId;
-            // created.body.clientSecret is intentionally never read or returned.
+            if (destination !== undefined) {
+              const secret = created.body.clientSecret;
+              if (typeof secret !== "string" || secret === "") {
+                throw new TerminalError(
+                  "Zitadel created the app without a client secret; recover the credential explicitly",
+                );
+              }
+              await publishOidcSecret(destination, appId, secret);
+              if (!(await hasOidcSecret(destination, appId))) {
+                throw new TerminalError(
+                  "Published OIDC secret could not be verified; review the destination before retrying",
+                );
+              }
+            }
             changed = true;
           } else {
             appId = existing.id;
+            if (
+              destination !== undefined &&
+              !(await hasOidcSecret(destination, appId))
+            ) {
+              throw new TerminalError(
+                "Existing Zitadel app has no matching published secret; recover the credential explicitly",
+              );
+            }
             const current =
               management === undefined
                 ? existing
