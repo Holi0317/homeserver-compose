@@ -3,7 +3,8 @@ import { TerminalError, type ObjectContext } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import type { DestroyResult } from "../../runtime/ownership.ts";
-import { SecretRefSchema, verifySecretRef } from "../../secrets/store.ts";
+import { verifySecretRef } from "../../secrets/restate.ts";
+import { SecretRefSchema } from "../../secrets/store.ts";
 import {
   parseUnblockedResult,
   RemoteBlockedResultSchema,

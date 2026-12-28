@@ -8,13 +8,13 @@ import { zitadelProject } from "./project.ts";
 import { zitadelRole } from "./role.ts";
 
 const store = vi.hoisted(() => ({
-  hasOidcSecret: vi.fn(),
-  oidcDestinationVacant: vi.fn(),
-  publishOidcSecret: vi.fn(),
+  inspect: vi.fn(),
+  exists: vi.fn(),
+  create: vi.fn(),
 }));
-vi.mock("../../secrets/onepassword.ts", async (importOriginal) => ({
+vi.mock("../../secrets/store.ts", async (importOriginal) => ({
   ...(await importOriginal<object>()),
-  ...store,
+  secretStore: store,
 }));
 const transports = vi.hoisted(() => new WeakMap());
 vi.mock("./api.ts", async (importOriginal) => ({
@@ -409,11 +409,16 @@ it.each(["success", "lost-response", "failed-write", "occupied"] as const)(
     const spec = { ...oidcSpec, clientSecretDestination: destination };
     let live: Json | null = null;
     let published = false;
-    store.oidcDestinationVacant
-      .mockReset()
-      .mockResolvedValue(outcome !== "occupied");
-    store.hasOidcSecret.mockReset().mockImplementation(async () => published);
-    store.publishOidcSecret.mockReset().mockImplementation(async () => {
+    store.exists.mockReset().mockResolvedValue(outcome === "occupied");
+    store.inspect.mockReset().mockImplementation(async () =>
+      published
+        ? {
+            hasValue: true,
+            metadata: { issuer: target.apiUrl, appId: "500" },
+          }
+        : null,
+    );
+    store.create.mockReset().mockImplementation(async () => {
       published = outcome !== "failed-write";
       if (outcome !== "success") throw new Error("vault write failed");
     });
@@ -436,7 +441,7 @@ it.each(["success", "lost-response", "failed-write", "occupied"] as const)(
     const first = oidc.applyManaged(api.ctx, request(spec));
     if (outcome === "occupied") {
       await expect(first).rejects.toThrow(/destination is occupied/);
-      expect(store.publishOidcSecret).not.toHaveBeenCalled();
+      expect(store.create).not.toHaveBeenCalled();
       expect(
         api.calls.mock.calls.filter(
           ([call]) => call.method === "POST" && call.path.endsWith("/oidc"),
@@ -462,10 +467,10 @@ it.each(["success", "lost-response", "failed-write", "occupied"] as const)(
         result: { changed: false },
       });
     }
-    expect(store.publishOidcSecret).toHaveBeenCalledExactlyOnceWith(
+    expect(store.create).toHaveBeenCalledExactlyOnceWith(
       destination,
-      "500",
       "new-provider-secret",
+      { issuer: target.apiUrl, appId: "500" },
     );
     expect(
       JSON.stringify([...api.journal, ...api.state.values()]),

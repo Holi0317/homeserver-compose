@@ -1,7 +1,8 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
-import { SecretRefSchema, withSecret } from "../../secrets/store.ts";
+import { withSecret } from "../../secrets/restate.ts";
+import { SecretRefSchema } from "../../secrets/store.ts";
 import {
   execPsql,
   pgIdent,

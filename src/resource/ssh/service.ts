@@ -172,7 +172,7 @@ export interface SshTarget {
 export function createSshModel(
   transport: SshTransport,
   registry: SshProfileRegistry,
-  secrets: SecretStore = secretStore,
+  secrets: Pick<SecretStore, "resolve"> = secretStore,
 ) {
   /**
    * Resolve the profile named by the spec.

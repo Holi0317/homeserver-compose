@@ -114,8 +114,11 @@ it.each([
 });
 
 it("publishes only to homelab and sends the credential over stdin", async () => {
-  const { publishOidcSecret } = await loadAdapterWithToken();
+  const { onePassword: store } = await loadAdapterWithToken();
   const end = vi.fn();
+  execFile.mockImplementationOnce((_, __, ___, callback) => {
+    callback(null, "[]", "");
+  });
   execFile.mockImplementationOnce((binary, args, _options, callback) => {
     expect(binary).toBe("/bin/sh");
     expect(args.slice(3)).toEqual([
@@ -137,7 +140,9 @@ it("publishes only to homelab and sends the credential over stdin", async () => 
     };
   });
   await expect(
-    publishOidcSecret("jellyfin/oidc-client-secret", "500", "sensitive-value"),
+    store.create("jellyfin/oidc-client-secret", "sensitive-value", {
+      appId: "500",
+    }),
   ).resolves.toBeUndefined();
   expect(end).toHaveBeenCalledWith(
     expect.objectContaining({
@@ -147,10 +152,61 @@ it("publishes only to homelab and sends the credential over stdin", async () => 
           label: "password",
           value: "sensitive-value",
         }),
-        expect.objectContaining({ label: "username", value: "500" }),
+        expect.objectContaining({
+          label: "lab-secret-metadata",
+          value: '{"appId":"500"}',
+        }),
       ]),
     }),
   );
+});
+
+it("inspects metadata without returning plaintext", async () => {
+  const { onePassword: store } = await loadAdapterWithToken();
+  execFile
+    .mockImplementationOnce((_, __, ___, cb) => {
+      cb(null, '[{"id":"item1","title":"valkey.admin-password"}]', "");
+    })
+    .mockImplementationOnce((_, __, ___, cb) => {
+      cb(
+        null,
+        JSON.stringify({
+          fields: [
+            { label: "password", value: "secret" },
+            {
+              label: "lab-secret-metadata",
+              value: '{"issuer":"example","appId":"500"}',
+            },
+          ],
+        }),
+        "",
+      );
+    });
+  await expect(store.inspect(ref)).resolves.toEqual({
+    metadata: { issuer: "example", appId: "500" },
+    hasValue: true,
+  });
+});
+
+it.each([1, 2])("does not create over %i matching items", async (count) => {
+  const { onePassword: store } = await loadAdapterWithToken();
+  execFile.mockImplementationOnce((_, __, ___, cb) => {
+    cb(
+      null,
+      JSON.stringify(
+        Array.from({ length: count }, (_, id) => ({
+          id: String(id),
+          title: "valkey.admin-password",
+        })),
+      ),
+      "",
+    );
+  });
+  const calls = execFile.mock.calls.length;
+  await expect(store.create(ref, "secret")).rejects.toThrow(
+    count === 1 ? "destination already exists" : "Ambiguous",
+  );
+  expect(execFile.mock.calls).toHaveLength(calls + 1);
 });
 
 function loadAdapterWithToken() {

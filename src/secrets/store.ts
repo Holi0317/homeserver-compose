@@ -1,5 +1,4 @@
 import * as z from "zod";
-import type { ModelContext } from "../runtime/model.ts";
 import { onePassword } from "./onepassword.ts";
 
 /** A logical name, independent of the provider's vault, path or field. */
@@ -8,32 +7,22 @@ export const SecretRefSchema = z
   .regex(/^[a-z0-9]+(?:[-/][a-z0-9]+)*$/);
 export type SecretRef = z.infer<typeof SecretRefSchema>;
 
+export type SecretMetadata = Readonly<Record<string, string>>;
+
 /** Worker-local operations. Call only inside the consuming activity. */
 export interface SecretStore {
   resolve(ref: SecretRef): Promise<string>;
   verify(ref: SecretRef): Promise<void>;
+  exists(ref: SecretRef): Promise<boolean>;
+  inspect(
+    ref: SecretRef,
+  ): Promise<{ metadata: SecretMetadata; hasValue: boolean } | null>;
+  /** Create without editing an existing item; fail if the destination exists. */
+  create(
+    ref: SecretRef,
+    value: string,
+    metadata?: SecretMetadata,
+  ): Promise<void>;
 }
 
 export const secretStore: SecretStore = onePassword;
-
-export async function verifySecretRef(
-  ctx: ModelContext,
-  ref: SecretRef,
-): Promise<void> {
-  await ctx.run(() => secretStore.verify(ref));
-}
-
-/**
- * Resolve a secret and consume it inside the same activity. The callback must
- * return only non-secret data; the plaintext itself never enters the journal.
- */
-export async function withSecret<T>(
-  ctx: ModelContext,
-  ref: SecretRef,
-  consume: (value: string) => Promise<T>,
-): Promise<T> {
-  // Keep the existing activity name for Restate replay.
-  return await ctx.run("consume-op-secret", async () =>
-    consume(await secretStore.resolve(ref)),
-  );
-}

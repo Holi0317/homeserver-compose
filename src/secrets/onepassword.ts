@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import * as z from "zod";
-import type { SecretStore } from "./store.ts";
+import type { SecretMetadata, SecretStore } from "./store.ts";
 
 const VAULT = "homelab";
 const TIMEOUT_MS = 60_000;
@@ -88,11 +88,12 @@ const itemFields = z.object({
     z.object({ label: z.string(), value: z.string().optional() }),
   ),
 });
-const appIdLabel = "username";
+const metadataLabel = "lab-secret-metadata";
+const metadataSchema = z.record(z.string(), z.string());
 
-async function destinationItems(ref: string) {
+async function destinationItem(ref: string) {
   const title = itemTitle(ref);
-  return decode(
+  const [item, duplicate] = decode(
     itemList,
     await runOp(ref, "item list", [
       "item",
@@ -102,18 +103,18 @@ async function destinationItems(ref: string) {
       "--format=json",
     ]),
   ).filter((item) => item.title === title);
+  if (duplicate !== undefined)
+    throw new Error("Ambiguous 1Password secret destination");
+  return item;
 }
 
-export async function oidcDestinationVacant(ref: string): Promise<boolean> {
-  return (await destinationItems(ref)).length === 0;
+async function exists(ref: string): Promise<boolean> {
+  return (await destinationItem(ref)) !== undefined;
 }
 
-export async function hasOidcSecret(
-  ref: string,
-  appId: string,
-): Promise<boolean> {
-  const [item, duplicate] = await destinationItems(ref);
-  if (item === undefined || duplicate !== undefined) return false;
+async function inspect(ref: string) {
+  const item = await destinationItem(ref);
+  if (item === undefined) return null;
   const { fields } = decode(
     itemFields,
     await runOp(ref, "item read", [
@@ -126,21 +127,32 @@ export async function hasOidcSecret(
       item.id,
     ]),
   );
-  const bindings = fields.filter(({ label }) => label === appIdLabel);
-  const passwords = fields.filter(({ label }) => label === "password");
-  return (
-    bindings.length === 1 &&
-    bindings[0]?.value === appId &&
-    passwords.length === 1 &&
-    Boolean(passwords[0]?.value)
+  const [metadata, duplicate] = fields.filter(
+    ({ label }) => label === metadataLabel,
   );
+  if (
+    duplicate !== undefined ||
+    (metadata !== undefined && metadata.value === undefined)
+  ) {
+    throw new Error("Invalid 1Password secret metadata");
+  }
+  const passwords = fields.filter(({ label }) => label === "password");
+  return {
+    metadata:
+      metadata === undefined
+        ? {}
+        : decode(metadataSchema, metadata.value ?? ""),
+    hasValue: passwords.length === 1 && Boolean(passwords[0]?.value),
+  };
 }
 
-export async function publishOidcSecret(
+async function create(
   ref: string,
-  appId: string,
   password: string,
+  metadata?: SecretMetadata,
 ): Promise<void> {
+  if (await exists(ref))
+    throw new Error("1Password secret destination already exists");
   await runOp(
     ref,
     "item creation",
@@ -156,19 +168,24 @@ export async function publishOidcSecret(
           type: "CONCEALED",
           value: password,
         },
-        {
-          id: "username",
-          label: appIdLabel,
-          purpose: "USERNAME",
-          type: "STRING",
-          value: appId,
-        },
+        ...(metadata === undefined
+          ? []
+          : [
+              {
+                label: metadataLabel,
+                type: "STRING",
+                value: JSON.stringify(metadata),
+              },
+            ]),
       ],
     }),
   );
 }
 
 export const onePassword: SecretStore = {
+  exists,
+  inspect,
+  create,
   async resolve(ref) {
     const title = itemTitle(ref);
     const stdout = await runOp(ref, "secret read", [

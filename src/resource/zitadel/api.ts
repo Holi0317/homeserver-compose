@@ -2,7 +2,8 @@ import { createPrivateKey, sign } from "node:crypto";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import type { ModelContext } from "../../runtime/model.ts";
-import { SecretRefSchema, withSecret } from "../../secrets/store.ts";
+import { withSecret } from "../../secrets/restate.ts";
+import { SecretRefSchema } from "../../secrets/store.ts";
 
 const DEFAULT_TOKEN_SCOPE =
   "openid profile urn:zitadel:iam:org:project:id:zitadel:aud";

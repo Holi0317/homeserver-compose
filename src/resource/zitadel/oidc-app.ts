@@ -1,12 +1,7 @@
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
-import {
-  hasOidcSecret,
-  oidcDestinationVacant,
-  publishOidcSecret,
-} from "../../secrets/onepassword.ts";
-import { SecretRefSchema } from "../../secrets/store.ts";
+import { SecretRefSchema, secretStore } from "../../secrets/store.ts";
 import {
   ZitadelApiError,
   ZitadelTargetSchema,
@@ -314,6 +309,24 @@ function verifyOidcApp(
   }
 }
 
+function credentialProvenance(apiUrl: string, appId: string) {
+  return { issuer: new URL(apiUrl).href.replace(/\/+$/, ""), appId };
+}
+
+async function hasPublishedCredential(
+  ref: string,
+  apiUrl: string,
+  appId: string,
+) {
+  const record = await secretStore.inspect(ref);
+  const expected = credentialProvenance(apiUrl, appId);
+  return (
+    record?.hasValue === true &&
+    record.metadata.issuer === expected.issuer &&
+    record.metadata.appId === expected.appId
+  );
+}
+
 export const zitadelOidcApp = defineModel({
   name: "ZitadelOidcApp",
   spec: ZitadelOidcAppSpecSchema,
@@ -353,7 +366,11 @@ export const zitadelOidcApp = defineModel({
             : {
                 credentialPublished:
                   typeof app?.id === "string" &&
-                  (await hasOidcSecret(spec.clientSecretDestination, app.id)),
+                  (await hasPublishedCredential(
+                    spec.clientSecretDestination,
+                    spec.apiUrl,
+                    app.id,
+                  )),
               }),
           state: app === null ? null : friendlyState(app.state),
           ...(app === null ? {} : observedOidcFriendly(oidc)),
@@ -408,7 +425,7 @@ export const zitadelOidcApp = defineModel({
           if (existing === null || typeof existing.id !== "string") {
             if (
               destination !== undefined &&
-              !(await oidcDestinationVacant(destination))
+              (await secretStore.exists(destination))
             ) {
               throw new TerminalError(
                 "OIDC secret destination is occupied; review it before creating the app",
@@ -435,8 +452,14 @@ export const zitadelOidcApp = defineModel({
                   "Zitadel created the app without a client secret; recover the credential explicitly",
                 );
               }
-              await publishOidcSecret(destination, appId, secret);
-              if (!(await hasOidcSecret(destination, appId))) {
+              await secretStore.create(
+                destination,
+                secret,
+                credentialProvenance(spec.apiUrl, appId),
+              );
+              if (
+                !(await hasPublishedCredential(destination, spec.apiUrl, appId))
+              ) {
                 throw new TerminalError(
                   "Published OIDC secret could not be verified; review the destination before retrying",
                 );
@@ -447,7 +470,7 @@ export const zitadelOidcApp = defineModel({
             appId = existing.id;
             if (
               destination !== undefined &&
-              !(await hasOidcSecret(destination, appId))
+              !(await hasPublishedCredential(destination, spec.apiUrl, appId))
             ) {
               throw new TerminalError(
                 "Existing Zitadel app has no matching published secret; recover the credential explicitly",

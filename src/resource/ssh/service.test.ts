@@ -271,7 +271,6 @@ it("pipeExec does not resolve secrets on a remapped SSH profile", async ({
       lookups.push(ref);
       return "fake-secret-value";
     },
-    verify: async () => undefined,
   });
   await expect(
     modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
@@ -302,7 +301,6 @@ it("pipes a logical secret without journaling echoed bytes", async ({
   });
   const { ssh } = createSshModel(transport, testRegistry(), {
     resolve: async () => "fake-secret-\r\nvalue\n",
-    verify: async () => undefined,
   });
   const journal: unknown[] = [];
   const result = await modelRoutes(ssh).object.pipeExec(
@@ -333,7 +331,6 @@ it.for([7, null])(
     const { ssh } = createSshModel(transport, testRegistry(), {
       resolve: async (ref) =>
         ref === "valkey/admin-password" ? admin : password,
-      verify: async () => undefined,
     });
     const journal: unknown[] = [];
     await expect(
@@ -362,7 +359,6 @@ it("hides secret store exceptions before journaling or opening SSH", async ({
     resolve: async () => {
       throw new Error("provider failed with fake-secret-value");
     },
-    verify: async () => undefined,
   });
   const journal: unknown[] = [];
   await expect(
@@ -385,7 +381,6 @@ it("hides secret-bearing transport exceptions from the journal", async ({
   };
   const { ssh } = createSshModel(transport, testRegistry(), {
     resolve: async () => "fake-secret-value",
-    verify: async () => undefined,
   });
   const journal: unknown[] = [];
   await expect(
@@ -412,7 +407,6 @@ it("renders a file inside SSH without journaling its failed write", async ({
   };
   const { ssh } = createSshModel(transport, testRegistry(), {
     resolve: async () => "fake-secret-value",
-    verify: async () => undefined,
   });
   const journal: unknown[] = [];
   await expect(

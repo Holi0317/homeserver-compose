@@ -112,24 +112,25 @@ Zitadel role changes).
 
 ### OIDC client secret publication
 
-Confidential OIDC apps can declare `clientSecretDestination`. A newly created
-app publishes its secret to a dedicated 1Password Login item in `homelab`
-before apply returns. The item is bound to the Zitadel app ID by its
-`username` field. Apply refuses to overwrite an occupied destination
-or proceed with an existing app whose item is missing or bound to another
-app. Refresh checks the binding, not whether Zitadel still accepts the password.
+The [secret store design](secret-store.md) separates issuer provenance from
+workflow ownership. In the target design, confidential OIDC apps opt into
+publication with `clientSecretDestination`. The model publishes the issued
+secret and provenance together before downstream consumers run. It checks
+that the stored provenance identifies the current Zitadel issuer and app
+incarnation; this does not prove that Zitadel still accepts the secret.
 
-Jellyfin uses `homelab/jellyfin.oidc-client-secret/password`. For an existing
-deployment, copy the current credential into that item and set the
-Login item's username to the existing Zitadel app ID before applying Jellyfin.
-Keep the old item until sign-in is verified. This copy does not rotate the
-credential.
+Jellyfin uses the stable item `jellyfin.oidc-client-secret` in `homelab`.
+Issuer URL and app ID are stored as `issuer` and `appId` in the
+`lab-secret-metadata` custom field. Migrate legacy items by adding that
+metadata after verifying the current app ID; leave the password unchanged.
+Keep the legacy source item until Jellyfin sign-in is verified.
 
-If Zitadel creates an app but publication fails, first check whether the
-item was saved despite the error. If it wasn't and the current secret is
-available, restore it with the app ID. Otherwise schedule an explicit
-rotation in Zitadel, store the new secret with the same app ID, then apply
-and restart consumers as needed. Retrying apply never rotates the secret.
+If publication fails after Zitadel creates the app, first check whether the
+destination already contains the current app's credential and provenance.
+If not, restore a known-good value with the correct provenance. If the value
+cannot be recovered, deliberately rotate it in Zitadel, update the vault
+item, and reconcile or restart consumers as needed. Apply must not rotate,
+overwrite, or treat a mismatched item as valid just to complete a retry.
 
 ## Managed resources
 

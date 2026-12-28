@@ -1,7 +1,6 @@
 import type { ObjectContext } from "@restatedev/restate-sdk";
 import { describe, it, vi } from "vitest";
 import { modelRoutes } from "../../runtime/model.ts";
-import type * as secrets from "../../secrets/store.ts";
 import { postgresDatabase } from "./database.ts";
 import { postgresRole } from "./role.ts";
 
@@ -17,8 +16,7 @@ vi.mock("../ssh/profiles.ts", () => ({
     }),
   },
 }));
-vi.mock("../../secrets/store.ts", async (importOriginal) => ({
-  ...(await importOriginal<typeof secrets>()),
+vi.mock("../../secrets/restate.ts", () => ({
   withSecret: async (
     _ctx: unknown,
     _ref: string,
