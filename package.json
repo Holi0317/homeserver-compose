@@ -16,26 +16,26 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@restatedev/restate": "^1.7.13",
-    "@restatedev/restate-sdk": "^1.17.3",
-    "@restatedev/restate-server": "^1.7.13",
-    "@types/node": "^26.6.5",
+    "@restatedev/restate": "^1.8.2",
+    "@restatedev/restate-sdk": "^1.19.1",
+    "@restatedev/restate-server": "^1.8.2",
+    "@types/node": "^26.6.12",
     "@types/ssh2": "^1.15.6",
-    "eslint": "^10.12.0",
-    "eslint-config-prettier": "^10.1.8",
-    "eslint-plugin-import-x": "^4.17.1",
-    "eslint-plugin-unicorn": "^77.0.0",
-    "prettier": "^3.9.10",
-    "tsx": "^4.23.15",
+    "eslint": "^10.17.0",
+    "eslint-config-prettier": "^10.2.0",
+    "eslint-plugin-import-x": "^4.20.4",
+    "eslint-plugin-unicorn": "^81.0.2",
+    "prettier": "^3.10.3",
+    "tsx": "^4.23.16",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.71.1",
+    "typescript-eslint": "^8.77.0",
     "vitest": "^5.1.2"
   },
   "dependencies": {
     "@commander-js/extra-typings": "~15.1.0",
     "commander": "~15.1.0",
-    "ssh2": "1.17.0",
+    "ssh2": "2.0.0",
     "yaml": "2.9.1",
-    "zod": "^4.6.6"
+    "zod": "^4.6.7"
   }
 }
