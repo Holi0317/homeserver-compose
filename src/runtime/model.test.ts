@@ -1,4 +1,4 @@
-import { it } from "vitest";
+import { expectTypeOf, it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { TerminalError } from "@restatedev/restate-sdk";
 import * as z from "zod";
@@ -74,7 +74,31 @@ const model = defineModel({
     describe: {
       description: "describe the resource",
       metadata: { kind: "observation" },
-      handler: async ({ spec }) => ({ name: spec.name }),
+      handler: async (input) => {
+        expectTypeOf<"args">().not.toExtend<keyof typeof input>();
+        return { name: input.spec.name };
+      },
+    },
+    search: {
+      kind: "shared",
+      args: z.strictObject({
+        query: z.string().transform((query) => query.length),
+        limit: z.number().default(10),
+      }),
+      handler: async ({ ctx, spec, args }) => {
+        expectTypeOf(ctx).toEqualTypeOf<restate.ObjectSharedContext>();
+        expectTypeOf(spec).toEqualTypeOf<z.output<typeof SpecSchema>>();
+        expectTypeOf(args).toEqualTypeOf<{ query: number; limit: number }>();
+        return { length: args.query, limit: args.limit };
+      },
+    },
+    rename: {
+      args: z.strictObject({ newName: z.string() }),
+      handler: ({ ctx, args }) => {
+        expectTypeOf(ctx).toEqualTypeOf<restate.ObjectContext>();
+        expectTypeOf(args).toEqualTypeOf<{ newName: string }>();
+        return args.newName;
+      },
     },
   },
 });
@@ -204,8 +228,43 @@ it("model custom methods are registered next to the lifecycle handlers", async (
     "describe",
     "destroy",
     "refresh",
+    "rename",
+    "search",
     "status",
   ]);
+});
+
+it("custom methods parse their own args without changing client inputs", async ({
+  expect,
+}) => {
+  const ctx = fakeContext("k");
+  const spec = { name: "httpbin" };
+  const { describe, search, rename } = routes.object;
+  type Client = restate.Client<restate.VirtualObject<typeof model>>;
+  interface SpecEnvelope {
+    spec: z.input<typeof SpecSchema>;
+  }
+  expectTypeOf<Client["search"]>()
+    .parameter(0)
+    .toEqualTypeOf<
+      SpecEnvelope & { query: string; limit?: number | undefined }
+    >();
+  expectTypeOf<Client["rename"]>()
+    .parameter(0)
+    .toEqualTypeOf<SpecEnvelope & { newName: string }>();
+  expectTypeOf<Client["describe"]>().parameter(0).toEqualTypeOf<SpecEnvelope>();
+
+  const result = await search(ctx, { spec, query: "abc" });
+  expectTypeOf(result).toEqualTypeOf<{ length: number; limit: number }>();
+  expect(result).toEqual({ length: 3, limit: 10 });
+  expect(await rename(ctx, { spec, newName: "api" })).toBe("api");
+
+  await expect(
+    search(ctx, invalid({ spec, query: "abc", newName: "api" })),
+  ).rejects.toThrow(/invalid model input/);
+  await expect(describe(ctx, invalid({ spec, unknown: true }))).rejects.toThrow(
+    /invalid model input/,
+  );
 });
 
 it("refresh persists observation and status reads it without remote work", async ({

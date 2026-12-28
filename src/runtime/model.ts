@@ -168,25 +168,16 @@ export type MethodKindOf<Method> = Method extends { kind: "shared" }
   : "exclusive";
 
 /**
- * Custom methods of a model. The args schema of a custom method is validated
- * at runtime and typed on the generated Restate client, but the handler sees
- * `args` as `any` (a record cannot carry per-method type parameters).
+ * Reverse-map the args schemas so each handler is contextualized only after
+ * its own schema is inferred. Methods without a schema have no `args`.
  */
-export type ModelMethods<Spec extends z.ZodType> = Record<
-  string,
-  | (ModelMethodOptions<ModelArgsSchema> & {
-      kind?: "exclusive";
-      handler: (
-        input: ModelMethodContext<z.output<Spec>, any, "exclusive">,
-      ) => unknown;
-    })
-  | (ModelMethodOptions<ModelArgsSchema> & {
-      kind: "shared";
-      handler: (
-        input: ModelMethodContext<z.output<Spec>, any, "shared">,
-      ) => unknown;
-    })
->;
+type ModelMethods<Spec extends z.ZodType, Schemas> = {
+  [K in keyof Schemas]: { args?: Schemas[K] & ModelArgsSchema } & ModelMethod<
+    Spec,
+    Schemas[K] extends ModelArgsSchema ? Schemas[K] : undefined,
+    unknown
+  >;
+};
 
 /** Wire shape of a method invocation: the spec plus the method arguments. */
 type EnvelopeInput<
@@ -233,8 +224,8 @@ export interface DestroyAbsent {
 /**
  * Handlers of the custom methods.
  *
- * When a model declares no `methods`, the type parameter falls back to its
- * constraint (an index signature); that case contributes no handlers.
+ * Only concrete method names contribute handlers; an index signature would
+ * also match the lifecycle handlers.
  */
 type CustomHandlers<Spec extends z.ZodType, Methods> = [string] extends [
   keyof Methods,
@@ -465,7 +456,8 @@ export function modelRoutes<Name extends string, Handlers>(
 export function defineModel<
   const Name extends string,
   Spec extends z.ZodType,
-  Methods extends ModelMethods<Spec>,
+  Schemas,
+  Methods,
   RefreshOut extends ModelRefreshResult | Promise<ModelRefreshResult> =
     ModelRefreshResult,
   ApplyArgs extends ModelArgsSchema | undefined = undefined,
@@ -525,8 +517,8 @@ export function defineModel<
   validateDestroy?: (
     input: ModelMethodContext<z.output<Spec>, NoInfer<DestroyArgs>>,
   ) => void;
-  /** Additional handlers of the resource. */
-  methods?: Methods;
+  /** Additional handlers, retaining their concrete kinds and return types. */
+  methods?: ModelMethods<Spec, Schemas> & Methods;
 }): restate.VirtualObjectDefinition<
   Name,
   ModelHandlers<
@@ -540,7 +532,11 @@ export function defineModel<
     DestroySpec
   >
 > {
-  const methods = definition.methods ?? ({} as Methods);
+  // The wrapper pairs each handler with the schema it uses to parse its input.
+  const methods = (definition.methods ?? {}) as Record<
+    string,
+    ModelMethod<Spec, ModelArgsSchema | undefined, unknown>
+  >;
   for (const reserved of RESERVED_METHODS) {
     if (reserved in methods) {
       throw new Error(`Model method '${reserved}' is reserved`);
