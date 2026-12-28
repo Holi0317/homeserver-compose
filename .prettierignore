@@ -1,7 +1,6 @@
 .omp/
 .restate/
 packages/
-docker/
 docs/
 design/
 files/

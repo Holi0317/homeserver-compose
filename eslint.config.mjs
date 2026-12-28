@@ -9,7 +9,7 @@ import importPlugin from "eslint-plugin-import-x";
 
 export default defineConfig([
   {
-    ignores: ["node_modules", "dist", "docker/**"],
+    ignores: ["node_modules", "dist"],
   },
 
   js.configs.recommended,
