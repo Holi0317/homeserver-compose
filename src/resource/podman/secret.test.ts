@@ -14,7 +14,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { modelRoutes, RESOURCE_STATE_KEY } from "../../runtime/model.ts";
 import { secretStore } from "../../secrets/store.ts";
 import { sshProfileRegistry } from "../ssh/profiles.ts";
-import { interpreterArgv } from "../ssh/runner.ts";
+import { interpreterArgv } from "../ssh/step.ts";
 import type { SshExecArgs, SshPipeArgs } from "../ssh/service.ts";
 import { podmanSecret, type PodmanSecretSpec } from "./secret.ts";
 
@@ -133,12 +133,11 @@ async function fixture(
   const state = new Map<string, unknown>([[RESOURCE_STATE_KEY, snapshot]]);
   const runScript = async (input: SshExecArgs, stdin?: string) => {
     expect(input.expectedHostKeyFingerprint).toBe(fingerprint);
-    if (Array.isArray(input.command))
-      throw new Error("expected a staged script");
+    const { run } = input;
+    if (run.script === undefined) throw new Error("expected a staged script");
     const path = join(directory, "guard.py");
-    await writeFile(path, input.command.script);
-    const shell = input.shell?.shell as Parameters<typeof interpreterArgv>[0];
-    const [program, ...args] = interpreterArgv(shell);
+    await writeFile(path, run.script);
+    const [program, ...args] = interpreterArgv(run.shell);
     const result = spawnSync(
       program,
       args.map((word) => (word === "{0}" ? path : word)),
@@ -146,7 +145,7 @@ async function fixture(
         cwd: directory,
         env: {
           ...process.env,
-          ...input.shell?.env,
+          ...input.env,
           PATH: `${directory}:${process.env.PATH}`,
           QUADLET_UNIT_DIRS: join(directory, "quadlet"),
         },
@@ -174,7 +173,7 @@ async function fixture(
     objectClient: () => ({
       exec: runScript,
       pipeExec: async (input: SshPipeArgs) => {
-        expect(input.localPrefix).toEqual({
+        expect(input.stdin).toEqual({
           secretRef: secret,
           stripNewlines: true,
         });

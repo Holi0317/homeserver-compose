@@ -209,25 +209,22 @@ export async function execAcl(
       : `\0{{secret:${distinctPassword ? "password" : "admin"}}}`;
   try {
     const result = await sshTarget(ctx, target.ssh).pipeExec({
-      localPrefix: {
+      stdin: {
         text: `{{secret:admin}}${passwordInput}`,
         secretReferences: {
           admin: target.adminSecretRef,
           ...(distinctPassword && { password: passwordRef }),
         },
       },
-      command: { script: ACL_SCRIPT },
-      shell: {
-        shell: "python",
-        env: {
-          VALKEY_ACL_REQUEST: JSON.stringify([
-            target.containerName,
-            target.podmanUser,
-            VALKEY_SOCKET,
-            passwordRef !== undefined,
-            args,
-          ]),
-        },
+      run: { script: ACL_SCRIPT, shell: "python" },
+      env: {
+        VALKEY_ACL_REQUEST: JSON.stringify([
+          target.containerName,
+          target.podmanUser,
+          VALKEY_SOCKET,
+          passwordRef !== undefined,
+          args,
+        ]),
       },
       timeoutSec: target.timeoutSeconds,
       expectedHostKeyFingerprint: target.hostKeyFingerprint,

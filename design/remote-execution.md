@@ -81,36 +81,35 @@ instead, which is how arbitrary environment reaches the command.
 
 ## Writing commands
 
-The command API follows the GitHub Actions step model, which is the easiest
-way to reason about it:
-
-| GitHub Actions step | This transport |
-| --- | --- |
-| `run:` | `{ script }` (script mode) |
-| a step with no shell of its own | argv mode (`string[]`) |
-| `shell: bash` (default) / `shell: python` / custom `{0}` template | `shell.shell` |
-| step `env:` | `shell.env`, set in the child process |
-| action input via stdin | `pipeExec` stdin payload |
-| "pass secrets via env, don't interpolate into `run:`" | constant script + env |
+`exec` and `pipeExec` take one GitHub Actions-style step object. The required
+`run` field holds either `{ argv }` or `{ script, shell? }`. The script
+interpreter defaults to `bash`; it can also be `sh`, `python`, or a custom argv
+template with one `{0}` word. Both modes can set `env`, `cwd`, `umask`,
+`timeoutSec`, and `okExitCodes` alongside `run`. `pipeExec` adds `stdin`; the
+SSH profile still owns the target, privilege, and runner path.
 
 Model authors compose a command in this order:
 
-1. **Argv mode first.** One program with known arguments needs no shell, no
-   quoting, and no environment. Dynamic values are argv words.
-2. **Script mode means a constant script.** The script source never contains
-   a dynamic value — parameters ride in `shell.env`, exactly like a step's
-   `env:`. An interpolated script (even quoted with `shlexQuote`) is the
-   injection class this substrate exists to rule out, and a constant script is
-   trivially reviewable.
+1. **Argv mode first.** Use `{ run: { argv: ["program", "arg"] } }` to execute one
+   program directly. Dynamic arguments are separate argv words, not quoted
+   fragments of shell source.
+2. **Script mode means constant source.** Pass dynamic parameters in `env`,
+   exactly like a GitHub Actions step. Never interpolate parameters into the
+   script, even with `shlexQuote`. For a checked-in Python operation, ship the
+   `.py` asset alongside the worker module, read it at module scope, and pass
+   its contents as `{ run: { script, shell: "python" }, env }`. The runner stages the
+   source as a file; don't put the source in a `python3 -c` argv argument.
 3. **Bulk data and secrets travel on stdin** (`pipeExec`), never in argv,
    env, or script source.
 
 Use argv mode for a dynamic argument list rather than interpolating it into a
-script. Pass a logical secret reference or a `{{secret:name}}` template as
-`pipeExec` input. The SSH activity resolves it through the worker's secret
-store and sends only the resulting bytes on stdin. Literal text is passed
-unchanged; a single secret reference can explicitly strip CR and LF (as
-Podman secret creation does). Templates preserve their separators and newlines.
+script. `pipeExec` accepts either `stdin: { text, secretReferences? }` (bindings
+for `{{secret:name}}` placeholders in `text`) or
+`stdin: { secretRef, stripNewlines? }`. The SSH activity resolves references
+inside the journaled activity and sends only the resulting bytes on stdin.
+Literal text is passed unchanged; a single secret reference can explicitly
+strip CR and LF (as Podman secret creation does). Templates preserve their
+separators and newlines.
 
 The runner is the transport's execution substrate and belongs to the
 transport owner.
@@ -205,9 +204,10 @@ Rules:
 ### Expected non-zero exits are explicit
 
 A non-zero exit is a failure unless the caller supplies an explicit
-`okExitCodes` policy. Probes such as `systemctl is-active` may treat a state
-exit as a valid answer, but that choice belongs to the domain operation. The
-transport must not convert all non-zero exits into success.
+`okExitCodes` policy: a list of integers from `0` to `255`, or `"any"`.
+A signal or timeout still fails. Probes such as `systemctl is-active` may
+treat a state exit as a valid answer, but that choice belongs to the domain
+operation.
 
 ### Secrets never become transport metadata
 
@@ -234,6 +234,24 @@ against a local fake SSH server that runs the real runner. Domain tests
 assert generated commands and resource transitions without a network. One
 real smoke scenario through the configured profile remains required before
 relying on a new remote model.
+
+## Deploying incompatible request changes
+
+The step with a `run` field is the Restate API, not the runner's wire format.
+Journaled requests using an older shape cannot replay against the new worker.
+Pause new submissions and use Restate's invocation list to drain outstanding
+work, including upstream workflows and model calls that could still emit or
+replay an old SSH request:
+
+```sh
+pnpm exec restate sql "SELECT id, target, status FROM sys_invocation WHERE status <> 'completed';"
+```
+
+In a watched checkout, stop the worker after draining and before switching
+source. Start the new worker with its checked-in script assets and register
+it before resuming submissions with updated callers. If you cannot drain the
+affected invocations, postpone the cutover. Registering at a new URL alone
+does not prevent an old workflow from issuing a fresh call to `Ssh`.
 
 ## Replacement and transport interaction
 

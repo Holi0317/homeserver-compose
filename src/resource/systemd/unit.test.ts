@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mkdir,
   mkdtemp,
@@ -10,16 +11,30 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { it } from "vitest";
+import { expect as assert, it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { modelRoutes } from "../../runtime/model.ts";
 import { file, FileSpecSchema } from "../file/service.ts";
+import type { SshExecArgs } from "../ssh/service.ts";
 import {
   serviceUnitFor,
   systemdUnit,
   unitFilePath,
   type SystemdUnitSpec,
 } from "./unit.ts";
+
+const linkScript = readFileSync(
+  new URL("./unit-links.py", import.meta.url),
+  "utf8",
+);
+const networkScript = readFileSync(
+  new URL("./quadlet-network.py", import.meta.url),
+  "utf8",
+);
+const fileScript = readFileSync(
+  new URL("../file/file-operation.py", import.meta.url),
+  "utf8",
+);
 
 const UNIT_CONTENT = "[Install]\nWantedBy=multi-user.target\n";
 const ownedSpec: SystemdUnitSpec = {
@@ -112,20 +127,40 @@ function fakeContext(
         };
       }
       return {
-        exec: async ({
-          command,
-          shell,
-        }: {
-          command: string[];
-          shell?: { env: Record<string, string> };
-        }) => {
-          const env = shell?.env;
-          const action =
-            command[0] === "python3"
-              ? (env?.ACTION ?? (env?.LINKS ? "disable-links" : "scan-links"))
-              : command[0] === "systemctl"
-                ? command[1]
-                : command[0];
+        exec: async ({ run, env }: SshExecArgs) => {
+          let action: string;
+          if (run.argv !== undefined) {
+            const { argv } = run;
+            action = argv[0] === "systemctl" ? argv[1] : argv[0];
+          } else {
+            assert(run.shell).toBe("python");
+            if (!env) throw new Error("missing SSH script environment");
+            switch (run.script) {
+              case linkScript:
+                assert(env).toMatchObject({
+                  UNIT: service,
+                  FRAGMENT: fragment,
+                });
+                action = env.LINKS ? "disable-links" : "scan-links";
+                break;
+              case networkScript:
+                assert(env.ACTION).toMatch(/^network-/);
+                assert(JSON.parse(env.NETWORK_REQUEST)).toMatchObject({
+                  source: unitFilePath(key),
+                  service,
+                  fragment,
+                });
+                action = env.ACTION;
+                break;
+              case fileScript:
+                assert(env).toMatchObject({ FILE_PATH: unitFilePath(key) });
+                assert(env.ACTION).toMatch(/^(identify|remove)$/);
+                action = env.ACTION;
+                break;
+              default:
+                throw new Error("unexpected SSH script");
+            }
+          }
           events.push(action);
           if (host.fail === action) throw new Error(`remote ${action} failed`);
           let stdout = "";

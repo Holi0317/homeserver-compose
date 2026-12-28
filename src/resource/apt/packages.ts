@@ -84,8 +84,8 @@ async function missingPackages(
   expectedHostKeyFingerprint: string,
 ): Promise<string[]> {
   const result = await target.exec({
-    command: { script: probeMissing },
-    shell: { env: { PACKAGES: packages.join(" ") } },
+    run: { script: probeMissing },
+    env: { PACKAGES: packages.join(" ") },
     expectedHostKeyFingerprint,
     timeoutSec: 60,
   });
@@ -139,12 +139,10 @@ export const aptPackages = defineModel({
       );
       if (missing.length === 0) return { changed: false, installed: [] };
       const result = await target.exec({
-        command: { script: installMissing },
-        shell: {
-          env: {
-            PACKAGES: missing.join(" "),
-            DEBIAN_FRONTEND: "noninteractive",
-          },
+        run: { script: installMissing },
+        env: {
+          PACKAGES: missing.join(" "),
+          DEBIAN_FRONTEND: "noninteractive",
         },
         expectedHostKeyFingerprint: spec.hostKeyFingerprint,
         timeoutSec: 600,

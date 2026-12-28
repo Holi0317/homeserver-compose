@@ -206,15 +206,17 @@ export async function execPsql(
     "ON_ERROR_STOP=1",
   ];
   return await target.pipeExec({
-    localPrefix: { text: `${sql}\n` },
-    command: [
-      "sh",
-      "-ec",
-      'if [ "$(id -un)" != "$1" ]; then echo "PostgreSQL Podman account changed" >&2; exit 1; fi; shift; exec "$@"',
-      "postgres-podman-account",
-      spec.podmanUser,
-      ...psql,
-    ],
+    stdin: { text: `${sql}\n` },
+    run: {
+      argv: [
+        "sh",
+        "-ec",
+        'if [ "$(id -un)" != "$1" ]; then echo "PostgreSQL Podman account changed" >&2; exit 1; fi; shift; exec "$@"',
+        "postgres-podman-account",
+        spec.podmanUser,
+        ...psql,
+      ],
+    },
     timeoutSec: spec.timeoutSeconds ?? 300,
     expectedHostKeyFingerprint: spec.fingerprint,
   });

@@ -31,7 +31,7 @@ const routes = modelRoutes(caddyIngress).object;
 function fakeContext(systemctlOutput?: string) {
   const state = new Map<string, unknown>();
   const files = new Map<string, { content: string; identity: string }>();
-  const commands: string[][] = [];
+  const commands: Array<string[] | string> = [];
   let version = 1;
   let failReload = false;
   let running = false;
@@ -66,15 +66,14 @@ function fakeContext(systemctlOutput?: string) {
         };
       return {
         exec: async ({
-          command,
-          shell,
+          run,
+          env,
         }: {
-          command: string[];
-          shell?: { env?: Record<string, string> };
+          run: { argv: string[] } | { script: string };
+          env?: Record<string, string>;
         }) => {
-          const args = command;
-          commands.push(args);
-          const env = shell?.env;
+          const args = "argv" in run ? run.argv : undefined;
+          commands.push("script" in run ? run.script : run.argv);
           let stdout = "";
           if (env?.ACTION === "identify") {
             const artifact = files.get(env.FILE_PATH);
@@ -89,6 +88,8 @@ function fakeContext(systemctlOutput?: string) {
             stdout = JSON.stringify({
               outcome: found ? "removed" : "alreadyAbsent",
             });
+          } else if (args === undefined) {
+            throw new Error("Unexpected SSH script");
           } else if (args[0] === "sha256sum") {
             stdout = sha256(files.get(args.at(-1)!)!.content);
           } else if (args[0] === "cp" || args[0] === "mv") {

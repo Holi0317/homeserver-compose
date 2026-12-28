@@ -25,8 +25,8 @@ vi.mock("../../secrets/restate.ts", () => ({
 }));
 
 interface PsqlRequest {
-  command: string[];
-  localPrefix: { text: string };
+  run: { argv: string[] };
+  stdin: { text: string };
   expectedHostKeyFingerprint: string;
 }
 
@@ -96,11 +96,11 @@ describe("PostgresDatabase ownership", () => {
       ...dbSpec,
       encoding: "UTF8",
     });
-    expect(calls[2].localPrefix.text).toContain(
+    expect(calls[2].stdin.text).toContain(
       'REASSIGN OWNED BY "old_owner" TO "appuser";',
     );
-    expect(calls[2].command).toEqual(expect.arrayContaining(["-d", "appdb"]));
-    expect(calls[3].localPrefix.text).toContain(
+    expect(calls[2].run.argv).toEqual(expect.arrayContaining(["-d", "appdb"]));
+    expect(calls[3].stdin.text).toContain(
       'ALTER DATABASE "appdb" OWNER TO "appuser";',
     );
     expect(calls[3].expectedHostKeyFingerprint).toBe(fingerprint);
@@ -111,9 +111,7 @@ describe("PostgresDatabase ownership", () => {
     await expect(
       db.destroy(ctx, { spec: dbSpec, allowDestroy: true }),
     ).resolves.toEqual({ destroyed: true });
-    expect(calls[6].localPrefix.text).toBe(
-      'DROP DATABASE IF EXISTS "appdb";\n',
-    );
+    expect(calls[6].stdin.text).toBe('DROP DATABASE IF EXISTS "appdb";\n');
   });
 
   it("claims a created database without treating its post-create OID as ownership proof", async ({
@@ -136,7 +134,7 @@ describe("PostgresDatabase ownership", () => {
       converged: true,
       claim: { binding: "unknown" },
     });
-    expect(calls[2].localPrefix.text).toContain('CREATE DATABASE "appdb"');
+    expect(calls[2].stdin.text).toContain('CREATE DATABASE "appdb"');
     const snapshot = await db.status(ctx);
     expect(snapshot?.observation?.observed).toMatchObject({
       identity: { oid: dbRow.oid, systemIdentifier: cluster },
@@ -222,7 +220,7 @@ describe("PostgresRole ownership", () => {
     await expect(
       role.destroy(ctx, { spec: roleSpec, allowDestroy: true }),
     ).resolves.toEqual({ destroyed: true });
-    expect(calls[3].localPrefix.text).toBe('DROP ROLE IF EXISTS "appuser";\n');
+    expect(calls[3].stdin.text).toBe('DROP ROLE IF EXISTS "appuser";\n');
   });
 
   it("binds only safe creation proof and blocks cleanup without reviewed consent", async ({
@@ -240,7 +238,7 @@ describe("PostgresRole ownership", () => {
       input: { spec: { ...roleSpec, secretRef: "app/role-password" } },
     });
     expect(claim).toMatchObject({ binding: "owned", phase: "reconciled" });
-    expect(calls[1].localPrefix.text).toMatch(
+    expect(calls[1].stdin.text).toMatch(
       /^BEGIN;\nCREATE ROLE "appuser" .*PASSWORD 'SCRAM-SHA-256\$.*;\nSELECT[\s\S]+\nCOMMIT;/,
     );
     expect(state.get("resource/ownership")).toMatchObject({

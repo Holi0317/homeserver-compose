@@ -53,17 +53,14 @@ function operation(
   binding?: z.output<typeof probeSchema>,
 ): SshExecArgs {
   return {
-    command: { script: SECRET_OPERATION },
-    shell: {
-      shell: "python",
-      env: {
-        PODMAN_SECRET_NAME: key,
-        PODMAN_SECRET_ACTION: action,
-        ...(binding && {
-          PODMAN_SECRET_STORE: binding.store,
-          PODMAN_SECRET_ID: binding.secretId ?? "",
-        }),
-      },
+    run: { script: SECRET_OPERATION, shell: "python" },
+    env: {
+      PODMAN_SECRET_NAME: key,
+      PODMAN_SECRET_ACTION: action,
+      ...(binding && {
+        PODMAN_SECRET_STORE: binding.store,
+        PODMAN_SECRET_ID: binding.secretId ?? "",
+      }),
     },
     expectedHostKeyFingerprint: fingerprint,
     okExitCodes: [0, 1],
@@ -172,7 +169,7 @@ export const podmanSecret = defineModel({
       // projects stdin or raw Podman output.
       const result = await sshTarget(ctx, spec.ssh).pipeExec({
         ...operation(key, spec.fingerprint, "apply", spec.before),
-        localPrefix: { secretRef: spec.secretRef, stripNewlines: true },
+        stdin: { secretRef: spec.secretRef, stripNewlines: true },
       });
       if (result.exitCode !== 0)
         throw new Error("Podman secret creation could not be confirmed");

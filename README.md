@@ -44,15 +44,12 @@ Stack and decisions (POC = `lab-vwd.1`):
   window); a resource spec selects one with `ssh` (default: the configured
   `defaultProfile`). `src/resource/ssh/transport.ts` is the transport implementation behind
   the model: it reuses the selected SSH connection, pins the host key, and
-  stages file content over SFTP before a remote `mv`/`chmod`. The connection
-  establishment is limited by `connectTimeoutSec` (default 30s), independently
-  of the timeout of a remote command, because Tailscale SSH authenticates
-  interactively. Remote commands use pinned `/bin/sh -c` by default;
-  `ShellSpec` can set the shell binary, environment, working directory, and
-  octal umask. The privilege of the connection belongs to the profile: a
-  profile with `sudo: true` runs its remote commands through `sudo -n`, which
-  wraps the selected shell invocation, not the raw command. A command may ask
-  for less privilege than the profile grants; it may never ask for more.
+  stages file content over SFTP. `connectTimeoutSec` (default 30s) covers
+  connection establishment, independently of the command timeout. Commands
+  take a step with `run: { argv }` for a direct program or `run: { script }`
+  for staged source. The SSH profile alone controls whether the runner uses `sudo -n`.
+  See [remote execution](design/remote-execution.md) for step options and
+  deployment changes.
 - **State**: the restate journal and all durable state live under `.restate/`
   (gitignored). Virtual-object KV state will be treated as per-instance state
   ("terraform-state-like"). Backup/restore of `.restate` is deferred.

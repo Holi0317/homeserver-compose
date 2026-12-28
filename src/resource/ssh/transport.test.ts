@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, it } from "vitest";
 import { Server as SshServer, utils, type Connection } from "ssh2";
 import { RUNNER_SOURCE_PATH, RUNNER_VERSION, runnerSha256 } from "./runner.ts";
-import { exec, pipeIntoSsh, writeFile, type SshProfile } from "./transport.ts";
+import { exec, writeFile, type SshProfile } from "./transport.ts";
 
 /**
  * The tests run the real runner: the fake SSH server pipes each channel
@@ -304,7 +304,7 @@ describe("silent SSH server", () => {
   }) => {
     const started = Date.now();
     await expect(() =>
-      exec(profileFor(port, 1), ["true"], { timeoutSec: 30 }),
+      exec(profileFor(port, 1), { run: { argv: ["true"] }, timeoutSec: 30 }),
     ).rejects.toThrow(
       /SSH connection to root@127\.0\.0\.1:\d+ did not complete within 1s/,
     );
@@ -319,7 +319,7 @@ describe("silent SSH server", () => {
     expect,
   }) => {
     await expect(() =>
-      exec(profileFor(port, 1), ["true"], { timeoutSec: 30 }),
+      exec(profileFor(port, 1), { run: { argv: ["true"] }, timeoutSec: 30 }),
     ).rejects.toThrow(/the host may require interactive authentication/);
   });
 });
@@ -331,14 +331,18 @@ describe("privilege", () => {
     const server = await commandServer({ stripSudo: true });
     try {
       const privileged = { ...server.profile, sudo: true };
-      const result = await exec(privileged, ["printf", "%s", "hi"]);
+      const result = await exec(privileged, {
+        run: { argv: ["printf", "%s", "hi"] },
+      });
       expect(result.stdout).toBe("hi");
       expect(server.execs[0]?.command).toBe(`sudo -n ${DIGEST_CHECK}`);
       expect(server.execs[1]?.command).toBe(`sudo -n ${RUNNER_INVOCATION}`);
 
       // Same pooled connection: the runner stays verified, only the
       // invocation privilege differs.
-      const plain = await exec(server.profile, ["printf", "%s", "hi"]);
+      const plain = await exec(server.profile, {
+        run: { argv: ["printf", "%s", "hi"] },
+      });
       expect(plain.stdout).toBe("hi");
       expect(server.execs[2]?.command).toBe(RUNNER_INVOCATION);
     } finally {
@@ -353,13 +357,14 @@ it("carries remote data in the request, never in shell source", async ({
   const server = await commandServer();
   try {
     const value = "quote' $(echo injected) ; --";
-    const result = await exec(server.profile, ["printf", "%s", value]);
+    const result = await exec(server.profile, {
+      run: { argv: ["printf", "%s", value] },
+    });
     expect(result.stdout).toBe(value);
-    const scripted = await exec(
-      server.profile,
-      { script: 'printf "%s" "$INPUT"' },
-      { shell: { env: { INPUT: value } } },
-    );
+    const scripted = await exec(server.profile, {
+      run: { script: 'printf "%s" "$INPUT"' },
+      env: { INPUT: value },
+    });
     expect(scripted.stdout).toBe(value);
 
     // Every channel command is one of the two constant strings, and the
@@ -369,7 +374,9 @@ it("carries remote data in the request, never in shell source", async ({
     const request = channelRequest(server.execs[1]!);
     expect(request.argv?.[2]).toBe(value);
 
-    const failed = await exec(server.profile, ["/bin/sh", "-c", "exit 3"]);
+    const failed = await exec(server.profile, {
+      run: { argv: ["/bin/sh", "-c", "exit 3"] },
+    });
     expect(failed.exitCode).toBe(3);
   } finally {
     server.close();
@@ -384,49 +391,59 @@ it("stages scripts and runs them under the named interpreter", async ({
     // Default: hardened bash on a staged file. Errexit stops the script at
     // the first failure, pipefail fails the pipeline, and $0 names the
     // private file the runner staged for this invocation.
-    const staged = await exec(server.profile, { script: "printf '%s' $0" });
+    const staged = await exec(server.profile, {
+      run: { script: "printf '%s' $0" },
+    });
     expect(staged.stdout).toMatch(/offswamp-script-/);
     const errexit = await exec(server.profile, {
-      script: "printf before; false; printf after",
+      run: { script: "printf before; false; printf after" },
     });
     expect(errexit.stdout).toBe("before");
     expect(errexit.exitCode).toBe(1);
     const pipefail = await exec(server.profile, {
-      script: "false | true",
+      run: { script: "false | true" },
     });
     expect(pipefail.exitCode).not.toBe(0);
 
-    const sh = await exec(
-      server.profile,
-      { script: "printf sh" },
-      { shell: { shell: "sh" } },
-    );
+    const sh = await exec(server.profile, {
+      run: { script: "printf sh", shell: "sh" },
+    });
     expect(sh.stdout).toBe("sh");
 
-    const python = await exec(
-      server.profile,
-      { script: "import sys; print(sys.version_info[0])" },
-      { shell: { shell: "python" } },
-    );
+    const python = await exec(server.profile, {
+      run: {
+        script: "import sys; print(sys.version_info[0])",
+        shell: "python",
+      },
+    });
     expect(python.stdout.trim()).toBe("3");
   } finally {
     server.close();
   }
 });
 
-it("sends exact stdin bytes after the runner request", async ({ expect }) => {
-  const server = await commandServer();
-  try {
-    const stdin = "first\r\nsecond\0é\n";
-    const result = await pipeIntoSsh(server.profile, stdin, ["cat"]);
-    expect(result).toEqual({ stdout: stdin, stderr: "", exitCode: 0 });
-    const recorded = Buffer.concat(server.execs.at(-1)!.stdin);
-    const bodyOffset = 4 + recorded.readUInt32BE(0);
-    expect(recorded.subarray(bodyOffset)).toEqual(Buffer.from(stdin));
-  } finally {
-    server.close();
-  }
-});
+it.for([
+  { argv: ["cat"] },
+  {
+    script: "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())",
+    shell: "python" as const,
+  },
+])(
+  "sends exact stdin bytes after the runner request (%j)",
+  async (run, { expect }) => {
+    const server = await commandServer();
+    try {
+      const stdin = "first\r\nsecond\0é\n";
+      const result = await exec(server.profile, { run, stdin });
+      expect(result).toEqual({ stdout: stdin, stderr: "", exitCode: 0 });
+      const recorded = Buffer.concat(server.execs.at(-1)!.stdin);
+      const bodyOffset = 4 + recorded.readUInt32BE(0);
+      expect(recorded.subarray(bodyOffset)).toEqual(Buffer.from(stdin));
+    } finally {
+      server.close();
+    }
+  },
+);
 
 describe("runner bootstrap", () => {
   it("installs the runner when the digest does not match", async ({
@@ -437,11 +454,10 @@ describe("runner bootstrap", () => {
       const directory = mkdtempSync(join(tmpdir(), "lab-runner-"));
       const target = join(directory, "runner.py");
       const staging = `/tmp/.offswamp-runner.${runnerSha256().slice(0, 8)}`;
-      const result = await exec({ ...server.profile, runnerPath: target }, [
-        "printf",
-        "%s",
-        "ok",
-      ]);
+      const result = await exec(
+        { ...server.profile, runnerPath: target },
+        { run: { argv: ["printf", "%s", "ok"] } },
+      );
       expect(result.stdout).toBe("ok");
       expect(readFileSync(target, "utf8")).toBe(readFileSync(RUNNER, "utf8"));
       expect(statSync(target).mode & 0o777).toBe(0o755);
@@ -457,9 +473,10 @@ describe("runner bootstrap", () => {
 
       // The connection keeps the verification: the next command is a
       // single runner invocation.
-      const second = await exec({ ...server.profile, runnerPath: target }, [
-        "true",
-      ]);
+      const second = await exec(
+        { ...server.profile, runnerPath: target },
+        { run: { argv: ["true"] } },
+      );
       expect(second.exitCode).toBe(0);
       expect(server.execs.at(-1)?.command).toBe(`python3 '${target}'`);
     } finally {
@@ -477,7 +494,10 @@ describe("runner bootstrap", () => {
         "runner.py",
       );
       await expect(
-        exec({ ...server.profile, runnerPath: target }, ["true"]),
+        exec(
+          { ...server.profile, runnerPath: target },
+          { run: { argv: ["true"] } },
+        ),
       ).rejects.toThrow(/did not converge/);
     } finally {
       server.close();

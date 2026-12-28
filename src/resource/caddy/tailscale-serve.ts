@@ -55,9 +55,9 @@ function parse<T extends z.ZodType>(schema: T, raw: string): z.output<T> {
 
 export async function inspectServe(exec: Exec) {
   const status = await exec({
-    command: ["tailscale", "serve", "status", "--json"],
+    run: { argv: ["tailscale", "serve", "status", "--json"] },
   });
-  const prefs = await exec({ command: ["tailscale", "debug", "prefs"] });
+  const prefs = await exec({ run: { argv: ["tailscale", "debug", "prefs"] } });
   return {
     services: new Map(
       Object.entries(parse(ServeStatus, status.stdout).Services ?? {}),
@@ -171,9 +171,9 @@ export async function withdrawServe(
   for (const [name, host] of removed) {
     livePorts(state, name, host);
     if (state.advertised.has(name))
-      await exec({ command: ["tailscale", "serve", "drain", name] });
+      await exec({ run: { argv: ["tailscale", "serve", "drain", name] } });
     if (state.services.has(name))
-      await exec({ command: ["tailscale", "serve", "clear", name] });
+      await exec({ run: { argv: ["tailscale", "serve", "clear", name] } });
   }
 }
 
@@ -196,10 +196,10 @@ export async function publishServe(
     const live = livePorts(state, name, host);
     for (const endpoint of endpoints) {
       if (!live.has(endpoint.front))
-        await exec({ command: publishCommand(name, endpoint) });
+        await exec({ run: { argv: publishCommand(name, endpoint) } });
     }
     if (!state.advertised.has(name))
-      await exec({ command: ["tailscale", "serve", "advertise", name] });
+      await exec({ run: { argv: ["tailscale", "serve", "advertise", name] } });
   }
 }
 

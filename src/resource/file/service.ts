@@ -68,8 +68,8 @@ function command(
   env?: Record<string, string>,
 ): SshExecArgs {
   return {
-    command: ["python3", "-c", operation],
-    shell: { env: { FILE_PATH: key, ACTION: action, ...env } },
+    run: { script: operation, shell: "python" },
+    env: { FILE_PATH: key, ACTION: action, ...env },
     expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   };
@@ -303,7 +303,7 @@ export const file = defineModel({
           OWNER: spec.owner,
           GROUP: spec.group,
         }),
-        localPrefix: {
+        stdin: {
           text: spec.content,
           secretReferences: spec.secretReferences,
         },

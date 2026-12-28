@@ -69,7 +69,7 @@ export async function inspectConfig(
     ctx,
     base,
   )({
-    command: ["sha256sum", "--", path],
+    run: { argv: ["sha256sum", "--", path] },
   });
   const digest = digestFromShaOutput(result.stdout);
   if (digest === null || (await identifyFile(ctx, path, base)) !== identity) {
@@ -90,13 +90,15 @@ export async function caddyRunning(
   base: BoundBase,
 ): Promise<boolean> {
   const result = await exec({
-    command: [
-      "systemctl",
-      "show",
-      "--property=LoadState,ActiveState",
-      "--",
-      base.serviceName,
-    ],
+    run: {
+      argv: [
+        "systemctl",
+        "show",
+        "--property=LoadState,ActiveState",
+        "--",
+        base.serviceName,
+      ],
+    },
     okExitCodes: [0, 1],
   });
   const status = parseSystemctlShow(result.stdout, CaddyUnitProperties);
@@ -130,18 +132,20 @@ export async function withCandidate<T>(
   const exec = pinnedSshExec(ctx, base);
   const { candidate: path } = paths(base);
   await exec({
-    command: [
-      "install",
-      "-d",
-      "-o",
-      "0",
-      "-g",
-      "1000",
-      "-m",
-      "0750",
-      "--",
-      base.configDirectory,
-    ],
+    run: {
+      argv: [
+        "install",
+        "-d",
+        "-o",
+        "0",
+        "-g",
+        "1000",
+        "-m",
+        "0750",
+        "--",
+        base.configDirectory,
+      ],
+    },
   });
   const staged = await ctx.objectClient(file, path).apply({
     spec: {
@@ -166,20 +170,22 @@ export async function withCandidate<T>(
   let outcome: T;
   try {
     const result = await exec({
-      command: [
-        "podman",
-        "run",
-        "--rm",
-        "--volume",
-        `${path}:/etc/caddy/caddy.json:ro,Z`,
-        "--secret",
-        "cloudflare-api-token,type=env,target=CLOUDFLARE_API_TOKEN",
-        base.caddyImage,
-        "caddy",
-        "validate",
-        "--config",
-        "/etc/caddy/caddy.json",
-      ],
+      run: {
+        argv: [
+          "podman",
+          "run",
+          "--rm",
+          "--volume",
+          `${path}:/etc/caddy/caddy.json:ro,Z`,
+          "--secret",
+          "cloudflare-api-token,type=env,target=CLOUDFLARE_API_TOKEN",
+          base.caddyImage,
+          "caddy",
+          "validate",
+          "--config",
+          "/etc/caddy/caddy.json",
+        ],
+      },
       timeoutSec: 300,
       okExitCodes: "any",
     });
@@ -226,12 +232,14 @@ export async function activateConfig(
   if (before) {
     await identifyFile(ctx, backup, base);
     await exec({
-      command: ["cp", "--remove-destination", "--", active, backup],
+      run: { argv: ["cp", "--remove-destination", "--", active, backup] },
     });
   }
-  await exec({ command: ["mv", "-f", "--", candidate.path, active] });
+  await exec({ run: { argv: ["mv", "-f", "--", candidate.path, active] } });
   if (running)
-    await exec({ command: ["systemctl", "reload", "--", base.serviceName] });
+    await exec({
+      run: { argv: ["systemctl", "reload", "--", base.serviceName] },
+    });
   const verified = await inspectConfig(ctx, base, active);
   if (!verified || !sameMovedFile(verified, candidate)) {
     throw new TerminalError(

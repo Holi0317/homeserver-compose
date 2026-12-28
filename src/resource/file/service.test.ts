@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import {
   mkdtemp,
   readFile,
@@ -9,12 +10,22 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
-import { it } from "vitest";
+import { expect as assert, it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { dashboardHost } from "../../app/grafana/dashboard-host.ts";
 import { sha256 } from "../../checksum.ts";
 import { modelRoutes } from "../../runtime/model.ts";
 import { file, FileSpecSchema, type FileSpec } from "./service.ts";
+
+const operation = readFileSync(
+  new URL("./file-operation.py", import.meta.url),
+  "utf8",
+);
+
+interface ScriptRequest {
+  run: { script: string; shell: string };
+  env: Record<string, string>;
+}
 
 interface WriteCall {
   content: string;
@@ -40,8 +51,17 @@ function fakeContext(
   let version = 0;
   let remoteReads = 0;
   let { digest, metadata } = options;
+  const filePath = options.key ?? "/etc/example.conf";
+  const scriptEnv = (request: ScriptRequest) => {
+    assert(request).toMatchObject({
+      run: { script: operation, shell: "python" },
+      env: { FILE_PATH: filePath },
+      timeoutSec: 60,
+    });
+    return request.env;
+  };
   const ctx = {
-    key: options.key ?? "/etc/example.conf",
+    key: filePath,
     date: { now: async () => Date.parse("2026-12-13T00:00:00Z") },
     run: (_name: string, fn: () => unknown) => fn(),
     get: async (stateKey: string) => state.get(stateKey) ?? null,
@@ -49,8 +69,8 @@ function fakeContext(
     clear: (stateKey: string) => state.delete(stateKey),
     objectClient() {
       return {
-        exec: async ({ shell }: { shell: { env: Record<string, string> } }) => {
-          const { ACTION, IDENTITY } = shell.env;
+        exec: async (request: ScriptRequest) => {
+          const { ACTION, IDENTITY } = scriptEnv(request);
           operations.push(ACTION);
           if (ACTION === "remove") {
             if (options.removeError) throw new Error("remote removal failed");
@@ -77,13 +97,14 @@ function fakeContext(
             }),
           };
         },
-        pipeExec: async (request: {
-          localPrefix: { text: string };
-          shell: { env: Record<string, string> };
-        }) => {
-          const { MODE, OWNER, GROUP } = request.shell.env;
-          const content = request.localPrefix.text;
-          operations.push("write");
+        pipeExec: async (
+          request: ScriptRequest & { stdin: { text: string } },
+        ) => {
+          const { ACTION, IDENTITY, MODE, OWNER, GROUP } = scriptEnv(request);
+          const content = request.stdin.text;
+          assert(ACTION).toBe("write");
+          assert(IDENTITY).toBe(digest ? `1:2:${version}` : "");
+          operations.push(ACTION);
           writes.push({ content, mode: MODE, owner: OWNER, group: GROUP });
           if (options.writeError)
             throw new Error(`upload failed while sending ${content}`);
@@ -208,11 +229,12 @@ it("converges the Grafana dashboard with the checked-in bytes", async ({
 it("uploads the terminfo source as exact stdin text", async ({ expect }) => {
   const sourcePath = "terminfo/xterm-ghostty";
   const content = await readFile(join(filesRoot, sourcePath), "utf8");
-  const { ctx, writes } = fakeContext();
+  const { ctx, writes, operations } = fakeContext();
   await routes.object.apply(ctx, {
     spec: { sourcePath, owner: "0", group: "0" },
   });
   expect(writes.map((write) => write.content)).toEqual([content]);
+  expect(operations.slice(0, 3)).toEqual(["probe", "write", "probe"]);
 });
 
 it("observes new source bytes only on the next invocation", async ({

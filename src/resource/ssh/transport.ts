@@ -16,8 +16,8 @@ import {
   runnerInvocation,
   runnerSha256,
   runnerStagingPath,
-  type ScriptShell,
 } from "./runner.ts";
+import type { SshStep } from "./step.ts";
 
 /**
  * Transport primitives beneath every resource kind. Remote operations share
@@ -66,50 +66,10 @@ export const SshProfileSchema = z.strictObject({
 
 export type SshProfile = z.infer<typeof SshProfileSchema>;
 
-/** Options of one remote command. */
-export interface SshRunOptions {
-  /** Wall-clock limit of the command, in seconds. */
-  timeoutSec?: number;
-  /** Shell the command runs in. */
-  shell?: ShellSpec;
-}
-
-/**
- * One remote command, in the shape of a GitHub Actions step:
- *
- * - `string[]` is argv mode: one program, executed directly with no shell and
- *   no quoting. Prefer it whenever a single program suffices.
- * - `{ script }` is a `run:` block: the runner stages the source to a
- *   private temp file and executes it through the interpreter named in
- *   `shell.shell` — `bash --noprofile --norc -e -o pipefail` by default, so
- *   a failing command or pipeline fails the script (`$0` names the staged
- *   file; use `trap … EXIT` for cleanup). The script must be a constant
- *   string. Pass every dynamic value through `shell.env` (like a step's
- *   `env:`) and never interpolate it into the script source, not even with
- *   `shlexQuote`. Bulk data and secrets travel on the channel's stdin via
- *   `pipeExec`, never in argv or script source.
- */
-export type RemoteCommand = string[] | { script: string };
-
 export interface RemoteRunResult {
   stdout: string;
   stderr: string;
   exitCode: number | null;
-}
-
-export interface ShellSpec {
-  /** Environment variables set for the command, in the child process. */
-  env?: Readonly<Record<string, string>>;
-  /** Working directory for the command. */
-  cwd?: string;
-  /** Octal process mask, e.g. `027`. */
-  umask?: string;
-  /**
-   * Interpreter a script runs through, like a GitHub Actions `shell:`
-   * value: a preset name (`bash` — the default, `sh`, `python`) or an argv
-   * template whose `{0}` word is the staged script path. Script mode only.
-   */
-  shell?: ScriptShell;
 }
 
 export class ExecFailure extends Error {
@@ -503,50 +463,21 @@ async function installRunner(
 }
 
 /**
- * Run one command on the target through the installed runner: argv mode
- * executes the program directly, and the profile's privilege wraps the
- * runner process.
+ * Run one step through the installed runner, optionally forwarding UTF-8
+ * stdin. The profile's privilege wraps the runner process.
  */
 export async function exec(
   profile: SshProfile,
-  command: RemoteCommand,
-  { timeoutSec = 300, shell }: SshRunOptions = {},
+  step: SshStep & { stdin?: string },
 ): Promise<RemoteRunResult> {
+  const { stdin, timeoutSec = stdin === undefined ? 300 : 120 } = step;
   return withConnection(profile, async (connection) => {
     await ensureRunner(connection, profile);
-    const { nonce, payload } = buildRunnerRequest(
-      command,
-      shell ?? {},
-      timeoutSec,
-    );
+    const { nonce, payload } = buildRunnerRequest(step, timeoutSec);
     return executeOnConnection(connection, {
       command: runnerInvocation(profile),
       timeoutSec,
-      maxBuffer: 16 * 1024 * 1024,
-      requestPrefix: payload,
-      nonce,
-    });
-  });
-}
-
-/** Run a remote command with the given UTF-8 stdin payload. */
-export async function pipeIntoSsh(
-  profile: SshProfile,
-  stdin: string,
-  remoteCommand: RemoteCommand,
-  { timeoutSec = 120, shell }: SshRunOptions = {},
-): Promise<RemoteRunResult> {
-  return withConnection(profile, async (connection) => {
-    await ensureRunner(connection, profile);
-    const { nonce, payload } = buildRunnerRequest(
-      remoteCommand,
-      shell ?? {},
-      timeoutSec,
-    );
-    return executeOnConnection(connection, {
-      command: runnerInvocation(profile),
-      timeoutSec,
-      maxBuffer: 1024 * 1024,
+      maxBuffer: (stdin === undefined ? 16 : 1) * 1024 * 1024,
       stdin,
       requestPrefix: payload,
       nonce,
@@ -659,9 +590,9 @@ export async function writeFile(
     // secret values, so the staging file must not outlive the write.
     ["rm", "-f", "--", staging],
   ];
-  for (const command of commands) {
-    const result = await exec(profile, command, { timeoutSec });
-    assertOk(command[0], result);
+  for (const argv of commands) {
+    const result = await exec(profile, { run: { argv }, timeoutSec });
+    assertOk(argv[0], result);
   }
 }
 
@@ -680,19 +611,8 @@ export async function probeHost(profile: SshProfile): Promise<void> {
  * can be exercised without a network and without the deployment configuration.
  */
 export interface SshTransport {
-  /** Run one command on the target host. */
-  exec(
-    profile: SshProfile,
-    command: RemoteCommand,
-    options: SshRunOptions,
-  ): Promise<RemoteRunResult>;
-  /** Run one command with a UTF-8 stdin payload. */
-  pipe(
-    profile: SshProfile,
-    stdin: string,
-    remoteCommand: RemoteCommand,
-    options: SshRunOptions,
-  ): Promise<RemoteRunResult>;
+  /** Run one step on the target host with optional resolved stdin. */
+  exec: typeof exec;
   /** Write a file on the target host, staged and moved into place. */
   writeFile(
     profile: SshProfile,
@@ -711,8 +631,7 @@ export interface SshTransport {
 
 /** The transport backed by the ssh2 client. */
 export const nodeSshTransport: SshTransport = {
-  exec: (profile, command, options) => exec(profile, command, options),
-  pipe: pipeIntoSsh,
+  exec,
   writeFile: (profile, remotePath, content, options) =>
     writeFile(profile, remotePath, content, options),
   probe: (profile) => probeHost(profile),

@@ -4,7 +4,8 @@ import { fileURLToPath } from "node:url";
 import { dirname } from "node:path";
 import * as z from "zod";
 import { sha256 } from "../../checksum.ts";
-import type { RemoteCommand, ShellSpec, SshProfile } from "./transport.ts";
+import type { SshProfile } from "./transport.ts";
+import { interpreterArgv, type SshStep } from "./step.ts";
 
 /**
  * The remote runner: the execution substrate the transport installs on every
@@ -20,46 +21,6 @@ import type { RemoteCommand, ShellSpec, SshProfile } from "./transport.ts";
 
 /** Wire protocol version shared by the runner and this controller. */
 export const RUNNER_VERSION = 2;
-
-/**
- * Preset script interpreters, in the shape of a GitHub Actions `shell:`
- * value. The controller resolves the name into an argv template; `{0}` is
- * the argv word the runner replaces with the staged script path. The
- * default is the hardened `bash` of an explicit GHA `shell: bash`, not the
- * `bash -e` GHA uses for unspecified shells.
- */
-export const SCRIPT_INTERPRETERS = {
-  bash: ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "{0}"],
-  sh: ["sh", "-e", "{0}"],
-  python: ["python3", "{0}"],
-} as const satisfies Record<string, readonly string[]>;
-
-/** A script interpreter: a preset name, or an argv template with `{0}`. */
-export type ScriptShell = keyof typeof SCRIPT_INTERPRETERS | readonly string[];
-
-/** Resolve a script interpreter into an argv template. */
-export function interpreterArgv(shell: ScriptShell | undefined): string[] {
-  if (shell === undefined) return [...SCRIPT_INTERPRETERS.bash];
-  if (typeof shell === "string") {
-    const preset = (SCRIPT_INTERPRETERS as Record<string, readonly string[]>)[
-      shell
-    ];
-    if (preset === undefined) {
-      throw new TypeError(
-        `Unknown script interpreter: ${shell}. Supported: ${Object.keys(
-          SCRIPT_INTERPRETERS,
-        ).join(", ")}`,
-      );
-    }
-    return [...preset];
-  }
-  if (shell.filter((word) => word === "{0}").length !== 1) {
-    throw new TypeError(
-      "A custom script interpreter template needs exactly one '{0}' word",
-    );
-  }
-  return [...shell];
-}
 
 /** The runner source as shipped in this repository. */
 export const RUNNER_SOURCE_PATH = fileURLToPath(
@@ -166,8 +127,7 @@ export interface RunnerRequest {
  * in shell source.
  */
 export function buildRunnerRequest(
-  command: RemoteCommand,
-  shell: ShellSpec,
+  { run: { argv, script, shell }, env = {}, cwd, umask }: SshStep,
   timeoutSec: number,
 ): RunnerRequest {
   const request: Record<string, unknown> = {
@@ -175,30 +135,13 @@ export function buildRunnerRequest(
     nonce: randomBytes(8).toString("hex"),
   };
 
-  if (Array.isArray(command)) {
-    if (command.length === 0 || command[0].length === 0) {
-      throw new TypeError(
-        "argv must be a non-empty list with a non-empty program",
-      );
-    }
-    if (shell.shell !== undefined) {
-      throw new TypeError("shell applies only to script mode");
-    }
-    if (command.includes("{0}")) {
-      throw new TypeError(
-        '"{0}" is the script path placeholder; use script mode',
-      );
-    }
-    request.argv = command;
+  if (argv !== undefined) {
+    request.argv = argv;
   } else {
-    if (command.script.length === 0) {
-      throw new TypeError("script must be a non-empty string");
-    }
-    request.argv = interpreterArgv(shell.shell);
-    request.script = command.script;
+    request.argv = interpreterArgv(shell);
+    request.script = script;
   }
 
-  const env = shell.env ?? {};
   const names = Object.keys(env);
   for (const name of names) {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) {
@@ -206,17 +149,14 @@ export function buildRunnerRequest(
     }
   }
   if (names.length > 0) request.env = env;
-  if (shell.cwd !== undefined) request.cwd = shell.cwd;
-  if (shell.umask !== undefined) {
-    if (
-      !/^[0-7]{1,4}$/.test(shell.umask) ||
-      Number.parseInt(shell.umask, 8) > 0o777
-    ) {
+  if (cwd !== undefined) request.cwd = cwd;
+  if (umask !== undefined) {
+    if (!/^[0-7]{1,4}$/.test(umask) || Number.parseInt(umask, 8) > 0o777) {
       throw new TypeError(
         "Shell umask must be an octal value from 0 through 0777",
       );
     }
-    request.umask = shell.umask;
+    request.umask = umask;
   }
   request.timeoutMs = timeoutSec * 1000;
 

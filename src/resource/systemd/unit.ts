@@ -228,13 +228,15 @@ const UnitProperties = z.object({
 
 async function showUnit(exec: UnitExec, service: string) {
   const result = await exec({
-    command: [
-      "systemctl",
-      "show",
-      "--property=Id,LoadState,ActiveState,UnitFileState,FragmentPath",
-      "--",
-      service,
-    ],
+    run: {
+      argv: [
+        "systemctl",
+        "show",
+        "--property=Id,LoadState,ActiveState,UnitFileState,FragmentPath",
+        "--",
+        service,
+      ],
+    },
     okExitCodes: [0, 1, 4],
     timeoutSec: 60,
   });
@@ -264,13 +266,11 @@ const LinkResult = z.union([
 
 async function unitLinks(exec: UnitExec, layout: Layout, disable?: Link[]) {
   const result = await exec({
-    command: ["python3", "-c", LINK_SCRIPT],
-    shell: {
-      env: {
-        UNIT: layout.service,
-        FRAGMENT: layout.fragment,
-        ...(disable && { LINKS: JSON.stringify(disable) }),
-      },
+    run: { script: LINK_SCRIPT, shell: "python" },
+    env: {
+      UNIT: layout.service,
+      FRAGMENT: layout.fragment,
+      ...(disable && { LINKS: JSON.stringify(disable) }),
     },
     timeoutSec: 60,
   });
@@ -306,12 +306,14 @@ async function setEnablement(
 ): Promise<void> {
   if (!isQuadlet(key)) {
     await exec({
-      command: [
-        "systemctl",
-        enabled ? "enable" : "disable",
-        "--",
-        layout.service,
-      ],
+      run: {
+        argv: [
+          "systemctl",
+          enabled ? "enable" : "disable",
+          "--",
+          layout.service,
+        ],
+      },
       timeoutSec: 60,
     });
     return;
@@ -330,15 +332,15 @@ async function setEnablement(
     }
     if (enabled && !existing) {
       await exec({
-        command: ["install", "-d", "-m", "0755", wantsDirectory],
+        run: { argv: ["install", "-d", "-m", "0755", wantsDirectory] },
         timeoutSec: 60,
       });
       await exec({
-        command: ["ln", "-sT", "--", layout.fragment, link],
+        run: { argv: ["ln", "-sT", "--", layout.fragment, link] },
         timeoutSec: 60,
       });
     } else if (!enabled && existing) {
-      await exec({ command: ["unlink", "--", link], timeoutSec: 60 });
+      await exec({ run: { argv: ["unlink", "--", link] }, timeoutSec: 60 });
     }
   }
 }
@@ -382,19 +384,17 @@ async function networkOperation(
   links?: Link[],
 ): Promise<NetworkResult> {
   const result = await exec({
-    command: ["python3", "-c", NETWORK_SCRIPT],
-    shell: {
-      env: {
-        ACTION: `network-${action}`,
-        NETWORK_REQUEST: JSON.stringify({
-          source,
-          service,
-          fragment,
-          identity,
-          proof,
-          links,
-        }),
-      },
+    run: { script: NETWORK_SCRIPT, shell: "python" },
+    env: {
+      ACTION: `network-${action}`,
+      NETWORK_REQUEST: JSON.stringify({
+        source,
+        service,
+        fragment,
+        identity,
+        proof,
+        links,
+      }),
     },
     timeoutSec: 120,
   });
@@ -497,7 +497,7 @@ async function retireUnit(
 
   if (running && !network) {
     await exec({
-      command: ["systemctl", "stop", "--", service],
+      run: { argv: ["systemctl", "stop", "--", service] },
       timeoutSec: 600,
     });
     const stopped = await showUnit(exec, service);
@@ -532,7 +532,7 @@ async function retireUnit(
       return result;
     }
   }
-  await exec({ command: ["systemctl", "daemon-reload"] });
+  await exec({ run: { argv: ["systemctl", "daemon-reload"] } });
   if (
     (await showUnit(exec, service)) !== null ||
     (await identifyFile(ctx, source, target)) !== null ||
@@ -661,7 +661,7 @@ export const systemdUnit = defineModel({
           layout.source.lastIndexOf("/"),
         );
         await exec({
-          command: ["install", "-d", "-m", "0755", directory],
+          run: { argv: ["install", "-d", "-m", "0755", directory] },
           timeoutSec: 60,
         });
         written = await ctx.objectClient(file, layout.source).apply({
@@ -670,7 +670,7 @@ export const systemdUnit = defineModel({
         });
       }
       const changed = written?.changed ?? false;
-      await exec({ command: ["systemctl", "daemon-reload"] });
+      await exec({ run: { argv: ["systemctl", "daemon-reload"] } });
       let expectedNetwork = previous?.network;
       const manageNetwork =
         management !== undefined &&
@@ -727,7 +727,7 @@ export const systemdUnit = defineModel({
             : "stop";
       if (stateAction !== undefined) {
         await exec({
-          command: ["systemctl", stateAction, "--", layout.service],
+          run: { argv: ["systemctl", stateAction, "--", layout.service] },
           timeoutSec: 600,
         });
       }
@@ -735,7 +735,7 @@ export const systemdUnit = defineModel({
       if (action !== undefined && (changed || force)) {
         if (action !== stateAction) {
           await exec({
-            command: ["systemctl", action, "--", layout.service],
+            run: { argv: ["systemctl", action, "--", layout.service] },
             timeoutSec: 600,
           });
         }

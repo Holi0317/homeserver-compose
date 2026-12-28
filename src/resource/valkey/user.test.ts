@@ -85,7 +85,7 @@ function fakeContext({ exists = true, exerciseScript = false } = {}) {
     clear: (key: string) => state.delete(key),
     objectClient: () => ({
       pipeExec: async (input: SshPipeArgs) => {
-        const request = input.shell?.env?.VALKEY_ACL_REQUEST;
+        const request = input.env?.VALKEY_ACL_REQUEST;
         if (request === undefined) throw new Error("Missing ACL request");
         const [, , , , [operation]] = JSON.parse(request) as [
           string,
@@ -126,31 +126,27 @@ function fakeContext({ exists = true, exerciseScript = false } = {}) {
         }
         let stdout = "";
         if (exerciseScript) {
-          const { localPrefix, command } = input;
-          if (!("text" in localPrefix) || Array.isArray(command)) {
+          const { run, stdin: binding } = input;
+          if (!("text" in binding) || !("script" in run)) {
             throw new Error("Expected a templated credential and a script");
           }
           const stdin = await resolveSecretTemplate(
-            localPrefix.text,
-            localPrefix.secretReferences ?? {},
+            binding.text,
+            binding.secretReferences ?? {},
             async (ref) =>
               ref === spec.adminSecretRef ? adminPassword : userPassword,
           );
-          const result = spawnSync(
-            "python3",
-            ["-c", fakePodman + command.script],
-            {
-              input: stdin,
-              encoding: "utf8",
-              env: {
-                ...process.env,
-                ...input.shell?.env,
-                TEST_ADMIN: adminPassword,
-                TEST_HASH: userHash,
-                TEST_REPLY: JSON.stringify(reply),
-              },
+          const result = spawnSync("python3", ["-c", fakePodman + run.script], {
+            input: stdin,
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              ...input.env,
+              TEST_ADMIN: adminPassword,
+              TEST_HASH: userHash,
+              TEST_REPLY: JSON.stringify(reply),
             },
-          );
+          });
           if (result.status !== 0) throw new Error(result.stderr);
           stdout = result.stdout;
         } else if (operation === "GETUSER") {

@@ -4,7 +4,7 @@ import { modelRoutes } from "../../runtime/model.ts";
 import { aptPackages, type AptPackagesSpec } from "./packages.ts";
 
 interface ScriptCall {
-  script: string;
+  run: { script: string };
   env?: Record<string, string>;
   expectedHostKeyFingerprint?: string;
 }
@@ -21,16 +21,8 @@ function fakeContext(...outputs: string[][]) {
     clear: (name: string) => state.delete(name),
     objectClient() {
       return {
-        exec: async (input: {
-          command: { script: string };
-          shell?: { env?: Record<string, string> };
-          expectedHostKeyFingerprint?: string;
-        }) => {
-          scripts.push({
-            script: input.command.script,
-            env: input.shell?.env,
-            expectedHostKeyFingerprint: input.expectedHostKeyFingerprint,
-          });
+        exec: async (input: ScriptCall) => {
+          scripts.push(input);
           const output = outputs[scripts.length - 1];
           if (!output) throw new Error("Unexpected package command");
           return {
@@ -62,8 +54,8 @@ it("refresh reports the installed set as converged without apt commands", async 
 
   expect(result).toEqual({ converged: true, observed: { missing: [] } });
   expect(scripts).toHaveLength(1);
-  expect(scripts[0].script).toContain("dpkg-query -W -f='${Status}'");
-  expect(scripts[0].script).not.toContain("podman");
+  expect(scripts[0].run.script).toContain("dpkg-query -W -f='${Status}'");
+  expect(scripts[0].run.script).not.toContain("podman");
   expect(scripts[0].env).toEqual({ PACKAGES: "podman cifs-utils" });
 });
 
@@ -105,7 +97,7 @@ it("apply is a no-op when every package is installed", async ({ expect }) => {
   expect(result).toEqual({ changed: false, installed: [] });
   // probe plus the post-apply refresh probe, never an apt command
   expect(scripts).toHaveLength(2);
-  expect(scripts.every((call) => call.script.includes("dpkg-query"))).toBe(
+  expect(scripts.every((call) => call.run.script.includes("dpkg-query"))).toBe(
     true,
   );
 });

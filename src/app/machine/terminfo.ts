@@ -19,7 +19,9 @@ export async function installGhosttyTerminfo(
 ): Promise<void> {
   await managedFile(scope, ghosttyTerminfo);
   const result = await scope.ssh(ghosttyTerminfo.spec.ssh).exec({
-    command: ["tic", "-x", "-o", "/usr/share/terminfo", ghosttyTerminfo.key],
+    run: {
+      argv: ["tic", "-x", "-o", "/usr/share/terminfo", ghosttyTerminfo.key],
+    },
     okExitCodes: "any",
     timeoutSec: 60,
   });

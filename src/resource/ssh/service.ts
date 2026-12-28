@@ -11,12 +11,11 @@ import {
   assertOk,
   nodeSshTransport,
   SshProfileSchema,
-  type ShellSpec,
   type SshProfile,
-  type SshRunOptions,
   type SshTransport,
 } from "./transport.ts";
 import { sshProfileRegistry, type SshProfileRegistry } from "./profiles.ts";
+import { SshStepSchema } from "./step.ts";
 
 /**
  * SSH transport model.
@@ -42,57 +41,18 @@ export const SshSpecSchema = z.strictObject({
 
 export type SshSpec = z.input<typeof SshSpecSchema>;
 
-/** Shell environment of the remote command. */
-export const SshShellSpecSchema = z.strictObject({
-  /** Environment variables set for the command, in the child process. */
-  env: z.record(z.string(), z.string()).optional(),
-  /** Working directory for the command. */
-  cwd: z.string().min(1).optional(),
-  /** Octal process mask, e.g. `027`. */
-  umask: z
-    .string()
-    .regex(/^[0-7]{1,4}$/)
-    .optional(),
-  /** Interpreter of a script command: a preset name (`bash` — the default,
-   * `sh`, `python`) or an argv template with a `{0}` word. */
-  shell: z.union([z.string().min(1), z.array(z.string()).min(1)]).optional(),
-});
-
-/** Exit codes a command may return without failing the invocation. */
-export const SshExitCodesSchema = z.union([
-  z.array(z.number().int()),
-  z.literal("any"),
-]);
-
-/** Arguments of `exec`. */
-const SshCommandArgsSchema = z.strictObject({
-  /** Command argv, or an explicit trusted shell script. */
-  command: z.union([
-    z
-      .array(z.string())
-      .min(1)
-      .refine((argv) => argv[0].length > 0),
-    z.strictObject({ script: z.string() }),
-  ]),
-  /** Wall-clock limit of the command, in seconds. */
-  timeoutSec: z.number().int().positive().optional(),
-  /** Shell the command runs in. */
-  shell: SshShellSpecSchema.optional(),
-  /** Exit codes that are a valid answer; defaults to `[0]`. */
-  okExitCodes: SshExitCodesSchema.optional(),
-  /** Refuse a profile remap after the caller resolved its target. */
+/** Arguments of `exec`: one step and an optional profile remap guard. */
+export const SshExecArgsSchema = SshStepSchema.extend({
   expectedHostKeyFingerprint:
     SshProfileSchema.shape.hostKeyFingerprint.optional(),
 });
 
-export const SshExecArgsSchema = SshCommandArgsSchema;
-
 export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
 
 /** Arguments of `pipeExec`. */
-export const SshPipeArgsSchema = SshCommandArgsSchema.extend({
+export const SshPipeArgsSchema = SshExecArgsSchema.extend({
   /** Literal text, a logical secret reference, or text with secret bindings. */
-  localPrefix: z.union([
+  stdin: z.union([
     z.strictObject({
       secretRef: SecretRefSchema,
       /** Remove every CR and LF from the resolved value before sending it. */
@@ -206,14 +166,6 @@ export function createSshModel(
     return profile;
   };
 
-  const runOptions = (args: {
-    timeoutSec?: number;
-    shell?: ShellSpec;
-  }): SshRunOptions => ({
-    timeoutSec: args.timeoutSec,
-    shell: args.shell,
-  });
-
   const ssh = defineModel({
     name: "Ssh",
     spec: SshSpecSchema,
@@ -261,13 +213,9 @@ export function createSshModel(
             args.expectedHostKeyFingerprint,
           );
           const result = await ctx.run("exec", () =>
-            transport.exec(profile, args.command, runOptions(args)),
+            transport.exec(profile, args),
           );
-          assertOk(
-            Array.isArray(args.command) ? args.command[0] : "script",
-            result,
-            args.okExitCodes,
-          );
+          assertOk(args.run.argv?.[0] ?? "script", result, args.okExitCodes);
           return { host: profile.host, ...result };
         },
       },
@@ -282,13 +230,12 @@ export function createSshModel(
             args.expectedHostKeyFingerprint,
           );
           const result = await ctx.run("pipe-exec", async () => {
-            const input = args.localPrefix;
-            const options = runOptions(args);
+            const input = args.stdin;
             if ("text" in input && input.secretReferences === undefined) {
               const text = await resolveSecretTemplate(input.text, {}, (ref) =>
                 secrets.resolve(ref),
               );
-              return await transport.pipe(profile, text, args.command, options);
+              return await transport.exec(profile, { ...args, stdin: text });
             }
 
             const resolved = new Set<string>();
@@ -318,12 +265,10 @@ export function createSshModel(
             }
 
             try {
-              const { exitCode, stdout } = await transport.pipe(
-                profile,
-                text,
-                args.command,
-                options,
-              );
+              const { exitCode, stdout } = await transport.exec(profile, {
+                ...args,
+                stdin: text,
+              });
               if (exitCode !== 0) return { exitCode, stdout: "", stderr: "" };
               // Secret-consuming commands must project only safe metadata on
               // success. Discard diagnostics and scrub verbatim echoes here.
@@ -336,11 +281,7 @@ export function createSshModel(
               throw new Error("Secret-bearing SSH command failed");
             }
           });
-          assertOk(
-            Array.isArray(args.command) ? args.command[0] : "script",
-            result,
-            args.okExitCodes,
-          );
+          assertOk(args.run.argv?.[0] ?? "script", result, args.okExitCodes);
           return { host: profile.host, ...result };
         },
       },

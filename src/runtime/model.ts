@@ -318,13 +318,11 @@ function envelopeSchema(
   spec: z.ZodType,
   args: ModelArgsSchema | undefined,
 ): z.ZodObject<any, any> {
-  const base = z.strictObject({ spec });
-  if (!args) return base;
-  const shape = args.shape as Record<string, z.ZodType>;
-  if ("spec" in shape) {
+  if (!args) return z.strictObject({ spec });
+  if ("spec" in args.shape) {
     throw new Error("Model method argument 'spec' is reserved");
   }
-  return base.extend(shape);
+  return args.safeExtend({ spec }).strict();
 }
 
 /**

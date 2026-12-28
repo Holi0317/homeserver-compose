@@ -151,9 +151,7 @@ async function readCodename(
   fingerprint: string,
 ): Promise<string> {
   const result = await target.exec({
-    command: {
-      script: `. /etc/os-release && printf '%s' "$VERSION_CODENAME"`,
-    },
+    run: { script: `. /etc/os-release && printf '%s' "$VERSION_CODENAME"` },
     expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   });
@@ -211,16 +209,14 @@ async function installKeyring(
   fingerprint: string,
 ): Promise<void> {
   await target.exec({
-    command: {
+    run: {
       script:
         `t=$(mktemp) && curl -fsSL "$KEY_URL" -o "$t" && ` +
         `install -o 0 -g 0 -m 0644 "$t" "$KEYRING" && rm -f "$t"`,
     },
-    shell: {
-      env: {
-        KEY_URL: substitute(spec.gpgKeyUrl, codename),
-        KEYRING: spec.signedBy,
-      },
+    env: {
+      KEY_URL: substitute(spec.gpgKeyUrl, codename),
+      KEYRING: spec.signedBy,
     },
     timeoutSec: 120,
     expectedHostKeyFingerprint: fingerprint,
@@ -309,7 +305,7 @@ export const aptRepository = defineModel({
       const changed = outcome.changed || keyring === null;
       if (changed) {
         await target.exec({
-          command: { script: `apt-get update` },
+          run: { script: `apt-get update` },
           expectedHostKeyFingerprint: spec.fingerprint,
           timeoutSec: 600,
         });

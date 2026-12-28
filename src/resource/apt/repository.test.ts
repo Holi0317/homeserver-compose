@@ -33,8 +33,8 @@ const spec: AptRepositorySpec = {
 };
 
 interface ExecCall {
-  command: string[] | { script: string };
-  shell?: { env: Record<string, string> };
+  run: { script: string };
+  env?: Record<string, string>;
   expectedHostKeyFingerprint?: string;
 }
 
@@ -108,7 +108,7 @@ function fakeContext(
           if (input.expectedHostKeyFingerprint !== `fingerprint:${key}`)
             throw new Error("wrong pinned SSH target");
           let stdout = "";
-          const env = input.shell?.env;
+          const env = input.env;
           if (env?.ACTION === "identify") {
             const identity =
               env.FILE_PATH === spec.signedBy
@@ -140,9 +140,9 @@ function fakeContext(
               host.listContent = null;
               stdout = JSON.stringify({ outcome: "removed" });
             }
-          } else if (!Array.isArray(input.command)) {
-            if (input.command.script.includes("os-release")) stdout = "trixie";
-            if (input.command.script.includes("curl")) {
+          } else {
+            if (input.run.script.includes("os-release")) stdout = "trixie";
+            if (input.run.script.includes("curl")) {
               host.keyringPresent = true;
               if (host.replaceDuringKeyInstall) {
                 host.listContent = "# replacement\n";
@@ -225,9 +225,7 @@ it("apply re-downloads the key, writes the list, and updates the index only on d
   expect(drifted.fileApplies[0].key).toBe(
     "/etc/apt/sources.list.d/tailscale.list",
   );
-  const scripts = drifted.execs
-    .map((call) => (Array.isArray(call.command) ? "" : call.command.script))
-    .filter(Boolean);
+  const scripts = drifted.execs.map((call) => call.run.script);
   expect(scripts.some((script) => script.includes("curl -fsSL"))).toBe(true);
   expect(scripts.some((script) => script.includes("apt-get update"))).toBe(
     true,
@@ -243,9 +241,7 @@ it("apply on a converged host runs no apt-get update", async ({ expect }) => {
   const result = await routes.object.apply(converged.ctx, { spec });
 
   expect(result.aptUpdated).toBe(false);
-  const scripts = converged.execs
-    .map((call) => (Array.isArray(call.command) ? "" : call.command.script))
-    .filter(Boolean);
+  const scripts = converged.execs.map((call) => call.run.script);
   expect(scripts.some((script) => script.includes("apt-get update"))).toBe(
     false,
   );
@@ -290,7 +286,7 @@ it("retires only the exact source list it created and leaves a shared keyring al
   });
   expect(host.listIdentity).toBeNull();
   expect(host.keyringPresent).toBe(true);
-  expect(execs.map(({ shell }) => shell?.env.ACTION)).toEqual(["remove"]);
+  expect(execs.map(({ env }) => env?.ACTION)).toEqual(["remove"]);
 });
 
 it("does not acquire deletion rights by rewriting a pre-existing list", async ({

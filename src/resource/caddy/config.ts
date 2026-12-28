@@ -167,7 +167,7 @@ async function restore(ctx: restate.ObjectContext, pending: Pending) {
       if (previous?.digest !== priorActive.digest)
         terminal("The Caddy rollback file does not match the last good digest");
       ctx.set(PENDING, { ...pending, restoreSource: previous });
-      await exec({ command: ["mv", "-f", "--", backup, active] });
+      await exec({ run: { argv: ["mv", "-f", "--", backup, active] } });
       live = await inspectConfig(ctx, base, active);
       if (!live || !sameMovedFile(live, previous))
         terminal("Could not verify the restored Caddy configuration");
@@ -182,7 +182,9 @@ async function restore(ctx: restate.ObjectContext, pending: Pending) {
     }
   }
   if (candidate && live && (await caddyRunning(exec, base))) {
-    await exec({ command: ["systemctl", "reload", "--", base.serviceName] });
+    await exec({
+      run: { argv: ["systemctl", "reload", "--", base.serviceName] },
+    });
   }
   if (next.ready && before) {
     await publishServe(exec, await inspectServe(exec), priorServices);
