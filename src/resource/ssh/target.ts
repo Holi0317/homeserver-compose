@@ -1,7 +1,6 @@
-import { TerminalError, type ObjectContext } from "@restatedev/restate-sdk";
+import { TerminalError } from "@restatedev/restate-sdk";
 import { modelErrorMessage, type ModelContext } from "../../runtime/model.ts";
 import { sshProfileRegistry } from "./profiles.ts";
-import { sshTarget, type SshTarget } from "./service.ts";
 
 export interface SshPin {
   ssh: string;
@@ -30,14 +29,4 @@ export async function resolveSshPin(
       throw new TerminalError(modelErrorMessage(error));
     }
   });
-}
-
-/** Run commands only if the profile still resolves to the pinned host. */
-export function pinnedSshExec(
-  ctx: ObjectContext,
-  target: SshPin,
-): SshTarget["exec"] {
-  const { exec } = sshTarget(ctx, target.ssh);
-  return (args) =>
-    exec({ ...args, expectedHostKeyFingerprint: target.fingerprint });
 }

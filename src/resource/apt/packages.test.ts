@@ -6,7 +6,6 @@ import { aptPackages, type AptPackagesSpec } from "./packages.ts";
 interface ScriptCall {
   run: { script: string };
   env?: Record<string, string>;
-  expectedHostKeyFingerprint?: string;
 }
 
 function fakeContext(...outputs: string[][]) {
@@ -133,7 +132,4 @@ it("a managed package set can only be forgotten and retirement does not contact 
   expect(await routes.object.status(ctx)).toBeNull();
   expect(await routes.object.ownershipStatus(ctx)).toBeNull();
   expect(scripts).toHaveLength(2);
-  expect(
-    scripts.map((call) => `ssh:${call.expectedHostKeyFingerprint}`),
-  ).toEqual([target, target]);
 });

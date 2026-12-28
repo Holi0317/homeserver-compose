@@ -35,7 +35,6 @@ const spec: AptRepositorySpec = {
 interface ExecCall {
   run: { script: string };
   env?: Record<string, string>;
-  expectedHostKeyFingerprint?: string;
 }
 
 interface FileApplyCall {
@@ -105,8 +104,6 @@ function fakeContext(
       return {
         exec: async (input: ExecCall) => {
           execs.push(input);
-          if (input.expectedHostKeyFingerprint !== `fingerprint:${key}`)
-            throw new Error("wrong pinned SSH target");
           let stdout = "";
           const env = input.env;
           if (env?.ACTION === "identify") {

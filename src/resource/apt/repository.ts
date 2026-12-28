@@ -146,13 +146,9 @@ function substitute(field: string, codename: string): string {
 }
 
 /** Read the host's OS release codename. */
-async function readCodename(
-  target: SshTarget,
-  fingerprint: string,
-): Promise<string> {
+async function readCodename(target: SshTarget): Promise<string> {
   const result = await target.exec({
     run: { script: `. /etc/os-release && printf '%s' "$VERSION_CODENAME"` },
-    expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   });
   const codename = result.stdout.trim();
@@ -183,14 +179,10 @@ function renderList(spec: AptRepositorySpec, codename: string): string {
   return `${lines.join("\n")}\n`;
 }
 
-/** Desired state for the File writer, pinned to the parent's resolved host. */
-function sourceSpec(
-  spec: { ssh: string; fingerprint: string },
-  content: string,
-) {
+/** Desired state for the File writer on the same SSH profile. */
+function sourceSpec(spec: { ssh: string }, content: string) {
   return {
     ssh: spec.ssh,
-    expectedHostKeyFingerprint: spec.fingerprint,
     content,
     owner: "0",
     group: "0",
@@ -206,7 +198,6 @@ async function installKeyring(
   target: SshTarget,
   spec: AptRepositorySpec,
   codename: string,
-  fingerprint: string,
 ): Promise<void> {
   await target.exec({
     run: {
@@ -219,7 +210,6 @@ async function installKeyring(
       KEYRING: spec.signedBy,
     },
     timeoutSec: 120,
-    expectedHostKeyFingerprint: fingerprint,
   });
 }
 
@@ -245,7 +235,7 @@ export const aptRepository = defineModel({
   refresh: {
     handler: async ({ ctx, spec }): Promise<AptRepositoryRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const codename = await readCodename(target, spec.fingerprint);
+      const codename = await readCodename(target);
       const desired = renderList(spec, codename);
       const list = await ctx.objectClient(file, listFilePath(spec)).refresh({
         spec: sourceSpec(spec, desired),
@@ -293,11 +283,11 @@ export const aptRepository = defineModel({
         throw new TerminalError("APT source list incarnation changed");
       }
       const keyring = await identifyFile(ctx, spec.signedBy, spec);
-      const codename = await readCodename(target, spec.fingerprint);
+      const codename = await readCodename(target);
       const desired = renderList(spec, codename);
       // Keep the existing key rotation behavior without recording ownership
       // of this potentially shared keyring.
-      await installKeyring(target, spec, codename, spec.fingerprint);
+      await installKeyring(target, spec, codename);
       const outcome = await writer.apply({
         spec: sourceSpec(spec, desired),
         expectedIdentity,
@@ -306,7 +296,6 @@ export const aptRepository = defineModel({
       if (changed) {
         await target.exec({
           run: { script: `apt-get update` },
-          expectedHostKeyFingerprint: spec.fingerprint,
           timeoutSec: 600,
         });
       }
@@ -341,7 +330,7 @@ export const aptRepository = defineModel({
             destroySpec: { ssh: spec.ssh, identity: applied.listIdentity },
           }
         : { kind: "unknown" },
-    destroy: async ({ ctx, key, target, spec }) => {
+    destroy: async ({ ctx, key, spec }) => {
       if (!LIST_NAME_RE.test(key) || key.length > 100) {
         return { outcome: "blocked", reason: "invalid APT source list name" };
       }
@@ -352,7 +341,7 @@ export const aptRepository = defineModel({
           reason: "APT source list is claimed by the File model",
         };
       }
-      return removeFile(ctx, path, target, spec);
+      return removeFile(ctx, path, spec);
     },
   },
 });

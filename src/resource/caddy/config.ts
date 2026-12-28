@@ -3,7 +3,7 @@ import * as z from "zod";
 import { defineModel } from "../../runtime/model.ts";
 import { removeFile } from "../file/service.ts";
 import type { DestroyResult } from "../../runtime/ownership.ts";
-import { pinnedSshExec } from "../ssh/target.ts";
+import { sshTarget } from "../ssh/service.ts";
 import {
   activateConfig,
   caddyRunning,
@@ -146,7 +146,7 @@ async function ready(ctx: restate.ObjectSharedContext) {
 async function restore(ctx: restate.ObjectContext, pending: Pending) {
   const { priorActive, candidate, before, next } = pending;
   const base = before?.base ?? next.base;
-  const exec = pinnedSshExec(ctx, base);
+  const { exec } = sshTarget(ctx, base.ssh);
   const priorInventory = before ? inventory(before) : { sites: [] };
   const priorServices = services(priorInventory);
   const attemptedServices = services(inventory(next));
@@ -172,7 +172,7 @@ async function restore(ctx: restate.ObjectContext, pending: Pending) {
       if (!live || !sameMovedFile(live, previous))
         terminal("Could not verify the restored Caddy configuration");
     } else {
-      const removed = await removeFile(ctx, active, base.fingerprint, {
+      const removed = await removeFile(ctx, active, {
         ssh: base.ssh,
         identity: live.identity,
       });
@@ -233,7 +233,7 @@ async function reconcile(
   const candidate = await ctx.run("render-ingress-candidate", () =>
     renderCandidate(next.base, nextInventory),
   );
-  const exec = pinnedSshExec(ctx, next.base);
+  const { exec } = sshTarget(ctx, next.base.ssh);
   const running = await caddyRunning(exec, next.base);
   if (next.ready && !running)
     terminal("Caddy must be running before reconciling ingress sites");
@@ -355,7 +355,7 @@ export const caddyIngress = restate.object({
           );
         if (
           !serveMatches(
-            await inspectServe(pinnedSshExec(ctx, base)),
+            await inspectServe(sshTarget(ctx, base.ssh).exec),
             services(migrate),
           )
         )
@@ -366,7 +366,7 @@ export const caddyIngress = restate.object({
       } else if (migrate) {
         terminal("No existing Caddy configuration was found to migrate");
       }
-      const running = await caddyRunning(pinnedSshExec(ctx, base), base);
+      const running = await caddyRunning(sshTarget(ctx, base.ssh).exec, base);
       return await reconcile(
         ctx,
         current,
@@ -428,7 +428,7 @@ export const caddyIngress = restate.object({
         return false;
       if (!sameFile(await inspectActive(ctx, current), current.active))
         return false;
-      const exec = pinnedSshExec(ctx, current.base);
+      const { exec } = sshTarget(ctx, current.base.ssh);
       return (
         (await caddyRunning(exec, current.base)) &&
         serveMatches(await inspectServe(exec), services(inventory(current)))

@@ -115,27 +115,6 @@ it("exec runs the command against the resolved profile", async ({ expect }) => {
   expect(calls[0].profile).toEqual(PROFILE);
 });
 
-it("exec does not run on a remapped SSH profile", async ({ expect }) => {
-  const { transport, calls } = fakeTransport({ stdout: "sg-athena\n" });
-  const { ssh } = createSshModel(transport, testRegistry());
-  const routes = modelRoutes(ssh);
-  await expect(
-    routes.object.exec(fakeContext("athena"), {
-      spec: { profile: "athena" },
-      run: { argv: ["hostname"] },
-      expectedHostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
-    }),
-  ).rejects.toThrow(/no longer resolves to the expected host/);
-  expect(calls).toHaveLength(0);
-  await expect(
-    routes.object.exec(fakeContext("athena"), {
-      spec: { profile: "athena" },
-      run: { argv: ["hostname"] },
-      expectedHostKeyFingerprint: FINGERPRINT,
-    }),
-  ).resolves.toMatchObject({ stdout: "sg-athena\n" });
-});
-
 it.for(["python", undefined] as const)(
   "forwards staged script settings (shell %s)",
   async (shell, { expect }) => {
@@ -289,29 +268,6 @@ it("pipes literal text without altering newlines or command output", async ({
 
   expect(calls[0].step).toMatchObject({ run: { argv: ["cat"] }, stdin: text });
   expect(result).toMatchObject({ stdout: "result\n", stderr: "notice\n" });
-});
-
-it("pipeExec does not resolve secrets on a remapped SSH profile", async ({
-  expect,
-}) => {
-  const { transport, calls } = fakeTransport();
-  const lookups: string[] = [];
-  const { ssh } = createSshModel(transport, testRegistry(), {
-    resolve: async (ref) => {
-      lookups.push(ref);
-      return "fake-secret-value";
-    },
-  });
-  await expect(
-    modelRoutes(ssh).object.pipeExec(fakeContext("athena"), {
-      spec: { profile: "athena" },
-      stdin: { secretRef: "podman/example" },
-      run: { argv: ["cat"] },
-      expectedHostKeyFingerprint: `SHA256:${"B".repeat(43)}`,
-    }),
-  ).rejects.toThrow(/no longer resolves to the expected host/);
-  expect(lookups).toEqual([]);
-  expect(calls).toHaveLength(0);
 });
 
 it("rejects a local argv producer as SSH stdin", ({ expect }) => {

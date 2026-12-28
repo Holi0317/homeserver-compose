@@ -6,8 +6,8 @@ import { sha256 } from "../../checksum.ts";
 import { defineModel, modelErrorMessage } from "../../runtime/model.ts";
 import type { DestroyResult } from "../../runtime/ownership.ts";
 import { SecretRefSchema } from "../../secrets/store.ts";
-import type { SshTarget } from "../ssh/service.ts";
-import { pinnedSshExec, resolveSshPin, type SshPin } from "../ssh/target.ts";
+import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { resolveSshPin } from "../ssh/target.ts";
 import {
   file,
   FileIdentitySchema,
@@ -427,10 +427,9 @@ function requireNetworkCheck(result: NetworkResult) {
     throw new Error("could not verify Quadlet network state");
 }
 
-function fileSpec(spec: SystemdUnitSpec & SshPin, content: string) {
+function fileSpec(spec: SystemdUnitSpec & { ssh: string }, content: string) {
   return {
     ssh: spec.ssh,
-    expectedHostKeyFingerprint: spec.fingerprint,
     content,
     secretReferences: spec.secretReferences,
     mode: "0644",
@@ -441,7 +440,7 @@ function fileSpec(spec: SystemdUnitSpec & SshPin, content: string) {
 
 async function retireUnit(
   ctx: restate.ObjectContext,
-  target: SshPin,
+  target: { ssh: string },
   artifacts: Layout & {
     identity: string | null;
     links: Link[];
@@ -461,7 +460,7 @@ async function retireUnit(
   if (current !== null && current !== identity) {
     return { outcome: "blocked", reason: "unit source incarnation changed" };
   }
-  const exec = pinnedSshExec(ctx, target);
+  const { exec } = sshTarget(ctx, target.ssh);
   const running = await showUnit(exec, service);
   if (running && (running.id !== service || running.fragment !== fragment)) {
     return {
@@ -522,7 +521,7 @@ async function retireUnit(
   if (disabled.links.length !== 0)
     throw new Error(`could not verify that ${service} was disabled`);
   if (identity !== null) {
-    const result = await removeFile(ctx, source, target.fingerprint, {
+    const result = await removeFile(ctx, source, {
       ssh: target.ssh,
       identity,
     });
@@ -566,7 +565,7 @@ export const systemdUnit = defineModel({
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<UnitRefreshResult> => {
       const layout = unitLayout(key, spec.serviceUnit);
-      const exec = pinnedSshExec(ctx, spec);
+      const { exec } = sshTarget(ctx, spec.ssh);
       const source =
         spec.content === undefined
           ? undefined
@@ -640,7 +639,7 @@ export const systemdUnit = defineModel({
     }): Promise<UnitApplyResult> => {
       const { action, force } = args;
       const layout = unitLayout(key, spec.serviceUnit);
-      const exec = pinnedSshExec(ctx, spec);
+      const { exec } = sshTarget(ctx, spec.ssh);
       const previous =
         managedBinding === undefined
           ? undefined
@@ -794,7 +793,9 @@ export const systemdUnit = defineModel({
             `/etc/systemd/system/${wantedBy}.wants/${layout.service}`,
         ),
       );
-      const links = (await readLinks(pinnedSshExec(ctx, spec), layout)).filter(
+      const links = (
+        await readLinks(sshTarget(ctx, spec.ssh).exec, layout)
+      ).filter(
         (link) => declared.has(link.path) && link.target === layout.fragment,
       );
       const result = await retireUnit(ctx, spec, {
@@ -828,7 +829,7 @@ export const systemdUnit = defineModel({
       if (identity !== null && identity !== destroySpec.identity) {
         throw new TerminalError("unit source incarnation changed");
       }
-      const exec = pinnedSshExec(ctx, spec);
+      const { exec } = sshTarget(ctx, spec.ssh);
       if (destroySpec.network)
         requireNetworkCheck(
           await networkOperation(
@@ -881,7 +882,6 @@ export const systemdUnit = defineModel({
         destroySpec: { ...artifacts, links: [...links.values()] },
       };
     },
-    destroy: ({ ctx, target, spec }) =>
-      retireUnit(ctx, { ssh: spec.ssh, fingerprint: target }, spec),
+    destroy: ({ ctx, spec }) => retireUnit(ctx, spec, spec),
   },
 });

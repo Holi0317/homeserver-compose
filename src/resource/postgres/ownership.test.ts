@@ -27,7 +27,6 @@ vi.mock("../../secrets/restate.ts", () => ({
 interface PsqlRequest {
   run: { argv: string[] };
   stdin: { text: string };
-  expectedHostKeyFingerprint: string;
 }
 
 function fakeContext(...responses: string[]) {
@@ -103,7 +102,6 @@ describe("PostgresDatabase ownership", () => {
     expect(calls[3].stdin.text).toContain(
       'ALTER DATABASE "appdb" OWNER TO "appuser";',
     );
-    expect(calls[3].expectedHostKeyFingerprint).toBe(fingerprint);
     await expect(db.destroy(ctx, { spec: dbSpec })).rejects.toThrow(
       "requires allowDestroy=true",
     );

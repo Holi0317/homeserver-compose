@@ -15,7 +15,8 @@ import {
   parseUnblockedResult,
   RemoteBlockedResultSchema,
 } from "../remote-result.ts";
-import { sshTarget, type SshExecArgs } from "../ssh/service.ts";
+import { sshTarget } from "../ssh/service.ts";
+import type { SshStep } from "../ssh/step.ts";
 import { resolveSshPin } from "../ssh/target.ts";
 import { readRepoFile, RepoFilePathSchema } from "./repo-file.ts";
 /**
@@ -63,14 +64,12 @@ const cleanupSpec = z.strictObject({
 
 function command(
   key: string,
-  fingerprint: string,
   action: string,
   env?: Record<string, string>,
-): SshExecArgs {
+): SshStep {
   return {
     run: { script: operation, shell: "python" },
     env: { FILE_PATH: key, ACTION: action, ...env },
-    expectedHostKeyFingerprint: fingerprint,
     timeoutSec: 60,
   };
 }
@@ -80,8 +79,6 @@ const fileMetadataSchema = z.strictObject({
   secretReferences: z.record(z.string().min(1), SecretRefSchema).optional(),
   /** Name of the SSH connection profile. */
   ssh: z.string().min(1).optional(),
-  /** Guard internal writes against a profile remap after resolving the parent target. */
-  expectedHostKeyFingerprint: z.string().min(1).optional(),
   mode: z
     .string()
     .regex(/^[0-7]{3,4}$/)
@@ -158,11 +155,9 @@ async function desiredDigest(
 async function probe(
   ctx: restate.ObjectContext,
   key: string,
-  spec: { ssh: string; fingerprint: string },
+  spec: { ssh: string },
 ) {
-  const result = await sshTarget(ctx, spec.ssh).exec(
-    command(key, spec.fingerprint, "probe"),
-  );
+  const result = await sshTarget(ctx, spec.ssh).exec(command(key, "probe"));
   return parseUnblockedResult(probeResult, result.stdout).file;
 }
 
@@ -181,11 +176,9 @@ function matches(
 export async function identifyFile(
   ctx: restate.ObjectContext,
   key: string,
-  spec: { ssh: string; fingerprint: string },
+  spec: { ssh: string },
 ): Promise<string | null> {
-  const result = await sshTarget(ctx, spec.ssh).exec(
-    command(key, spec.fingerprint, "identify"),
-  );
+  const result = await sshTarget(ctx, spec.ssh).exec(command(key, "identify"));
   return (
     parseUnblockedResult(identityResult, result.stdout).file?.identity ?? null
   );
@@ -194,11 +187,10 @@ export async function identifyFile(
 export async function removeFile(
   ctx: restate.ObjectContext,
   key: string,
-  fingerprint: string,
   spec: z.output<typeof cleanupSpec>,
 ): Promise<DestroyResult> {
   const result = await sshTarget(ctx, spec.ssh).exec(
-    command(key, fingerprint, "remove", { IDENTITY: spec.identity }),
+    command(key, "remove", { IDENTITY: spec.identity }),
   );
   const parsed = removeResult.parse(JSON.parse(result.stdout));
   return parsed.outcome === "blocked" ? parsed : { outcome: parsed.outcome };
@@ -209,26 +201,13 @@ export const file = defineModel({
   spec: FileSpecSchema,
   resolveSpec: async (ctx, spec) => {
     const target = await resolveSshPin(ctx, "resolve-file-target", spec.ssh);
-    if (
-      spec.expectedHostKeyFingerprint !== undefined &&
-      spec.expectedHostKeyFingerprint !== target.fingerprint
-    ) {
-      throw new TerminalError(
-        "File profile no longer resolves to the expected host",
-      );
-    }
     const content =
       "sourcePath" in spec
         ? await readRepoFile(ctx, spec.sourcePath)
         : spec.content;
     return { ...spec, ...target, content };
   },
-  snapshotSpec: ({
-    content,
-    fingerprint: _fingerprint,
-    expectedHostKeyFingerprint: _expected,
-    ...spec
-  }) => ({
+  snapshotSpec: ({ content, fingerprint: _fingerprint, ...spec }) => ({
     ...spec,
     contentDigest: sha256(content),
   }),
@@ -297,7 +276,7 @@ export const file = defineModel({
         };
       }
       const result = await sshTarget(ctx, spec.ssh).pipeExec({
-        ...command(key, spec.fingerprint, "write", {
+        ...command(key, "write", {
           IDENTITY: before?.identity ?? "",
           MODE: spec.mode ?? "0644",
           OWNER: spec.owner,
@@ -341,14 +320,14 @@ export const file = defineModel({
             destroySpec: { ssh: spec.ssh, identity: applied.identity },
           }
         : { kind: "unknown" },
-    destroy: ({ ctx, key, target, spec }) => removeFile(ctx, key, target, spec),
+    destroy: ({ ctx, key, spec }) => removeFile(ctx, key, spec),
   },
 
   destroy: {
     handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
       const observed = await probe(ctx, key, spec);
       if (observed) {
-        const result = await removeFile(ctx, key, spec.fingerprint, {
+        const result = await removeFile(ctx, key, {
           ssh: spec.ssh,
           identity: observed.identity,
         });

@@ -15,7 +15,7 @@ import { expect as assert, it } from "vitest";
 import type * as restate from "@restatedev/restate-sdk";
 import { modelRoutes } from "../../runtime/model.ts";
 import { file, FileSpecSchema } from "../file/service.ts";
-import type { SshExecArgs } from "../ssh/service.ts";
+import type { SshStep } from "../ssh/step.ts";
 import {
   serviceUnitFor,
   systemdUnit,
@@ -127,7 +127,7 @@ function fakeContext(
         };
       }
       return {
-        exec: async ({ run, env }: SshExecArgs) => {
+        exec: async ({ run, env }: SshStep) => {
           let action: string;
           if (run.argv !== undefined) {
             const { argv } = run;

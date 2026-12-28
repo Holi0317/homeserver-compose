@@ -9,7 +9,8 @@ import {
   parseUnblockedResult,
   RemoteBlockedResultSchema,
 } from "../remote-result.ts";
-import { sshTarget, type SshExecArgs } from "../ssh/service.ts";
+import { sshTarget } from "../ssh/service.ts";
+import type { SshStep } from "../ssh/step.ts";
 import { resolveSshPin } from "../ssh/target.ts";
 
 /**
@@ -48,10 +49,9 @@ const removalSchema = z.union([
 
 function operation(
   key: string,
-  fingerprint: string,
   action: "probe" | "apply" | "destroy",
   binding?: z.output<typeof probeSchema>,
-): SshExecArgs {
+): SshStep {
   return {
     run: { script: SECRET_OPERATION, shell: "python" },
     env: {
@@ -62,21 +62,13 @@ function operation(
         PODMAN_SECRET_ID: binding.secretId ?? "",
       }),
     },
-    expectedHostKeyFingerprint: fingerprint,
     okExitCodes: [0, 1],
     timeoutSec: 120,
   };
 }
 
-async function probe(
-  ctx: ObjectContext,
-  key: string,
-  ssh: string,
-  fingerprint: string,
-) {
-  const result = await sshTarget(ctx, ssh).exec(
-    operation(key, fingerprint, "probe"),
-  );
+async function probe(ctx: ObjectContext, key: string, ssh: string) {
+  const result = await sshTarget(ctx, ssh).exec(operation(key, "probe"));
   if (result.exitCode !== 0)
     throw new Error(`Podman secret probe failed: ${result.stderr.trim()}`);
   return parseUnblockedResult(probeSchema, result.stdout);
@@ -86,11 +78,10 @@ async function remove(
   ctx: ObjectContext,
   key: string,
   ssh: string,
-  fingerprint: string,
   binding: z.output<typeof probeSchema>,
 ): Promise<DestroyResult> {
   const result = await sshTarget(ctx, ssh).exec(
-    operation(key, fingerprint, "destroy", binding),
+    operation(key, "destroy", binding),
   );
   if (result.exitCode !== 0)
     throw new Error(`Podman secret removal failed: ${result.stderr.trim()}`);
@@ -134,7 +125,7 @@ export const podmanSecret = defineModel({
     return {
       ...spec,
       ...target,
-      before: await probe(ctx, ctx.key, target.ssh, target.fingerprint),
+      before: await probe(ctx, ctx.key, target.ssh),
     };
   },
   // Only the logical reference is stored; its resolved value never is.
@@ -148,7 +139,7 @@ export const podmanSecret = defineModel({
   refresh: {
     handler: async ({ ctx, key, spec }): Promise<PodmanSecretRefreshResult> => {
       await verifySecretRef(ctx, spec.secretRef);
-      const observed = await probe(ctx, key, spec.ssh, spec.fingerprint);
+      const observed = await probe(ctx, key, spec.ssh);
       if (observed.store !== spec.before.store)
         throw new TerminalError("Podman secret store changed during refresh");
       const exists = observed.secretId !== null;
@@ -168,7 +159,7 @@ export const podmanSecret = defineModel({
       // Resolve and pipe inside the SSH activity. The remote script never
       // projects stdin or raw Podman output.
       const result = await sshTarget(ctx, spec.ssh).pipeExec({
-        ...operation(key, spec.fingerprint, "apply", spec.before),
+        ...operation(key, "apply", spec.before),
         stdin: { secretRef: spec.secretRef, stripNewlines: true },
       });
       if (result.exitCode !== 0)
@@ -198,8 +189,8 @@ export const podmanSecret = defineModel({
           }
         : { kind: "unknown" },
     destroy: ({ ctx, key, target, spec }) => {
-      const [fingerprint, store] = targetSchema.parse(JSON.parse(target));
-      return remove(ctx, key, spec.ssh, fingerprint, {
+      const [, store] = targetSchema.parse(JSON.parse(target));
+      return remove(ctx, key, spec.ssh, {
         store,
         secretId: spec.secretId,
       });
@@ -208,13 +199,7 @@ export const podmanSecret = defineModel({
 
   destroy: {
     handler: async ({ ctx, key, spec }): Promise<{ destroyed: boolean }> => {
-      const result = await remove(
-        ctx,
-        key,
-        spec.ssh,
-        spec.fingerprint,
-        spec.before,
-      );
+      const result = await remove(ctx, key, spec.ssh, spec.before);
       if (result.outcome === "blocked") {
         throw new TerminalError(
           `cannot destroy Podman secret ${key}: ${result.reason}`,

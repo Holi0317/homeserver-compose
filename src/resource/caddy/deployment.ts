@@ -4,8 +4,8 @@ import * as z from "zod";
 import { digestFromShaOutput, sha256 } from "../../checksum.ts";
 import type { ModelContext } from "../../runtime/model.ts";
 import { file, identifyFile, removeFile } from "../file/service.ts";
-import type { SshTarget } from "../ssh/service.ts";
-import { configuredSshProfile, pinnedSshExec } from "../ssh/target.ts";
+import { sshTarget, type SshTarget } from "../ssh/service.ts";
+import { configuredSshProfile } from "../ssh/target.ts";
 import { parseSystemctlShow } from "../systemd/properties.ts";
 import { renderInventory } from "./render.ts";
 import type { ConfigGlobalArgumentsSchema, Inventory } from "./schema.ts";
@@ -65,10 +65,7 @@ export async function inspectConfig(
 ): Promise<Artifact | null> {
   const identity = await identifyFile(ctx, path, base);
   if (identity === null) return null;
-  const result = await pinnedSshExec(
-    ctx,
-    base,
-  )({
+  const result = await sshTarget(ctx, base.ssh).exec({
     run: { argv: ["sha256sum", "--", path] },
   });
   const digest = digestFromShaOutput(result.stdout);
@@ -129,7 +126,7 @@ export async function withCandidate<T>(
   candidate: Candidate,
   activate: (file: Artifact) => Promise<T>,
 ): Promise<T> {
-  const exec = pinnedSshExec(ctx, base);
+  const { exec } = sshTarget(ctx, base.ssh);
   const { candidate: path } = paths(base);
   await exec({
     run: {
@@ -150,7 +147,6 @@ export async function withCandidate<T>(
   const staged = await ctx.objectClient(file, path).apply({
     spec: {
       ssh: base.ssh,
-      expectedHostKeyFingerprint: base.fingerprint,
       content: candidate.json,
       owner: "0",
       group: "0",
@@ -158,7 +154,7 @@ export async function withCandidate<T>(
     },
   });
   const cleanup = async () => {
-    const cleaned = await removeFile(ctx, path, base.fingerprint, {
+    const cleaned = await removeFile(ctx, path, {
       ssh: base.ssh,
       identity: staged.identity,
     });
@@ -221,7 +217,7 @@ export async function activateConfig(
   before: Artifact | null,
   running: boolean,
 ) {
-  const exec = pinnedSshExec(ctx, base);
+  const { exec } = sshTarget(ctx, base.ssh);
   const { active, backup } = paths(base);
   const live = await inspectConfig(ctx, base, active);
   if (live?.identity !== before?.identity || live?.digest !== before?.digest) {

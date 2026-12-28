@@ -10,12 +10,11 @@ import { resolveSecretTemplate } from "../../template/render.ts";
 import {
   assertOk,
   nodeSshTransport,
-  SshProfileSchema,
   type SshProfile,
   type SshTransport,
 } from "./transport.ts";
 import { sshProfileRegistry, type SshProfileRegistry } from "./profiles.ts";
-import { SshStepSchema } from "./step.ts";
+import { SshStepSchema, type SshStep } from "./step.ts";
 
 /**
  * SSH transport model.
@@ -41,16 +40,8 @@ export const SshSpecSchema = z.strictObject({
 
 export type SshSpec = z.input<typeof SshSpecSchema>;
 
-/** Arguments of `exec`: one step and an optional profile remap guard. */
-export const SshExecArgsSchema = SshStepSchema.extend({
-  expectedHostKeyFingerprint:
-    SshProfileSchema.shape.hostKeyFingerprint.optional(),
-});
-
-export type SshExecArgs = z.input<typeof SshExecArgsSchema>;
-
 /** Arguments of `pipeExec`. */
-export const SshPipeArgsSchema = SshExecArgsSchema.extend({
+export const SshPipeArgsSchema = SshStepSchema.extend({
   /** Literal text, a logical secret reference, or text with secret bindings. */
   stdin: z.union([
     z.strictObject({
@@ -116,7 +107,7 @@ export interface SshProbeResult {
 /** A bound SSH target: the remote operations of one profile. */
 export interface SshTarget {
   /** Run one command on the target host. */
-  exec(args: SshExecArgs): Promise<SshExecResult>;
+  exec(args: SshStep): Promise<SshExecResult>;
   /** Run one command with literal or secret-backed stdin. */
   pipeExec(args: SshPipeArgs): Promise<SshExecResult>;
   /** Write a file on the target host over SFTP. */
@@ -144,7 +135,6 @@ export function createSshModel(
   const resolveProfile = async (
     ctx: restate.ObjectContext | restate.ObjectSharedContext,
     name: string,
-    expectedHostKeyFingerprint?: string,
   ): Promise<SshProfile> => {
     const profile = await ctx.run("resolve-profile", () => {
       try {
@@ -155,14 +145,6 @@ export function createSshModel(
         );
       }
     });
-    if (
-      expectedHostKeyFingerprint !== undefined &&
-      profile.hostKeyFingerprint !== expectedHostKeyFingerprint
-    ) {
-      throw new restate.TerminalError(
-        "SSH profile no longer resolves to the expected host",
-      );
-    }
     return profile;
   };
 
@@ -205,13 +187,9 @@ export function createSshModel(
     methods: {
       exec: {
         kind: "shared",
-        args: SshExecArgsSchema,
+        args: SshStepSchema,
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
-          const profile = await resolveProfile(
-            ctx,
-            spec.profile,
-            args.expectedHostKeyFingerprint,
-          );
+          const profile = await resolveProfile(ctx, spec.profile);
           const result = await ctx.run("exec", () =>
             transport.exec(profile, args),
           );
@@ -224,11 +202,7 @@ export function createSshModel(
         kind: "shared",
         args: SshPipeArgsSchema,
         handler: async ({ ctx, spec, args }): Promise<SshExecResult> => {
-          const profile = await resolveProfile(
-            ctx,
-            spec.profile,
-            args.expectedHostKeyFingerprint,
-          );
+          const profile = await resolveProfile(ctx, spec.profile);
           const result = await ctx.run("pipe-exec", async () => {
             const input = args.stdin;
             if ("text" in input && input.secretReferences === undefined) {

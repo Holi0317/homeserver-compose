@@ -81,12 +81,10 @@ function packageNames(stdout: string): string[] {
 async function missingPackages(
   target: SshTarget,
   packages: string[],
-  expectedHostKeyFingerprint: string,
 ): Promise<string[]> {
   const result = await target.exec({
     run: { script: probeMissing },
     env: { PACKAGES: packages.join(" ") },
-    expectedHostKeyFingerprint,
     timeoutSec: 60,
   });
   return packageNames(result.stdout);
@@ -120,11 +118,7 @@ export const aptPackages = defineModel({
   refresh: {
     handler: async ({ ctx, spec }): Promise<AptPackagesRefreshResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const missing = await missingPackages(
-        target,
-        spec.packages,
-        spec.hostKeyFingerprint,
-      );
+      const missing = await missingPackages(target, spec.packages);
       return { converged: missing.length === 0, observed: { missing } };
     },
   },
@@ -132,11 +126,7 @@ export const aptPackages = defineModel({
   apply: {
     handler: async ({ ctx, spec }): Promise<AptPackagesApplyResult> => {
       const target = sshTarget(ctx, spec.ssh);
-      const missing = await missingPackages(
-        target,
-        spec.packages,
-        spec.hostKeyFingerprint,
-      );
+      const missing = await missingPackages(target, spec.packages);
       if (missing.length === 0) return { changed: false, installed: [] };
       const result = await target.exec({
         run: { script: installMissing },
@@ -144,7 +134,6 @@ export const aptPackages = defineModel({
           PACKAGES: missing.join(" "),
           DEBIAN_FRONTEND: "noninteractive",
         },
-        expectedHostKeyFingerprint: spec.hostKeyFingerprint,
         timeoutSec: 600,
       });
       const installed = packageNames(result.stdout);

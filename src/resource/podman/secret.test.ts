@@ -13,9 +13,8 @@ import type { ObjectContext } from "@restatedev/restate-sdk";
 import { afterEach, expect, it, vi } from "vitest";
 import { modelRoutes, RESOURCE_STATE_KEY } from "../../runtime/model.ts";
 import { secretStore } from "../../secrets/store.ts";
-import { sshProfileRegistry } from "../ssh/profiles.ts";
-import { interpreterArgv } from "../ssh/step.ts";
-import type { SshExecArgs, SshPipeArgs } from "../ssh/service.ts";
+import type { SshPipeArgs } from "../ssh/service.ts";
+import { interpreterArgv, type SshStep } from "../ssh/step.ts";
 import { podmanSecret, type PodmanSecretSpec } from "./secret.ts";
 
 const secret = "db-password";
@@ -27,7 +26,6 @@ const privateValue = "fixture-plaintext-do-not-log";
 const routes = modelRoutes(podmanSecret).object;
 const spec: PodmanSecretSpec = { ssh: "athena", secretRef: secret };
 const owner = "TestWorkflow";
-const fingerprint = sshProfileRegistry.resolve("athena").hostKeyFingerprint;
 const directories: string[] = [];
 
 afterEach(async () => {
@@ -131,8 +129,7 @@ async function fixture(
   }
   const snapshot = { desired: { spec } };
   const state = new Map<string, unknown>([[RESOURCE_STATE_KEY, snapshot]]);
-  const runScript = async (input: SshExecArgs, stdin?: string) => {
-    expect(input.expectedHostKeyFingerprint).toBe(fingerprint);
+  const runScript = async (input: SshStep, stdin?: string) => {
     const { run } = input;
     if (run.script === undefined) throw new Error("expected a staged script");
     const path = join(directory, "guard.py");

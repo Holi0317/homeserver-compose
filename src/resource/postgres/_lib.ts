@@ -218,6 +218,5 @@ export async function execPsql(
       ],
     },
     timeoutSec: spec.timeoutSeconds ?? 300,
-    expectedHostKeyFingerprint: spec.fingerprint,
   });
 }

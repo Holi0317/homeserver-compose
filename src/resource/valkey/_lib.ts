@@ -227,7 +227,6 @@ export async function execAcl(
         ]),
       },
       timeoutSec: target.timeoutSeconds,
-      expectedHostKeyFingerprint: target.hostKeyFingerprint,
     });
     if (result.exitCode === 0) return result.stdout;
   } catch (error) {
