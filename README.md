@@ -1,5 +1,10 @@
 # Ansible playbooks for building homelab
 
+> [!NOTE]  
+> Retired. I'm no longer using ansible for managing my server. See [labbo] instead
+
+[labbo]: https://github.com/Holi0317/labbo/
+
 The repository is named with compose as the server was built with docker compose.
 Now it has fully migrated to ansible. For the old docker compose files, check
 the git tree at [5112411c].
