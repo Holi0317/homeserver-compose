@@ -1,0 +1,638 @@
+import * as z from "zod";
+import {
+  Client,
+  type ClientChannel,
+  type ConnectConfig,
+  type SFTPWrapper,
+} from "ssh2";
+import { digestFromShaOutput, sha256 } from "../../checksum.ts";
+import {
+  buildRunnerRequest,
+  parseRunnerTrailer,
+  RUNNER_VERSION,
+  runnerBytes,
+  runnerDigestCheck,
+  runnerInstallCommands,
+  runnerInvocation,
+  runnerSha256,
+  runnerStagingPath,
+} from "./runner.ts";
+import type { SshStep } from "./step.ts";
+
+/**
+ * Transport primitives beneath every resource kind. Remote operations share
+ * SSH2 connections, pin the Tailscale SSH host key, and must run inside
+ * `ctx.run(...)` so Restate journals each invocation and result. Never return
+ * secret values from a run step.
+ *
+ * The transport knows nothing about which hosts exist: a connection profile
+ * names the target, and the `Ssh` model owns the profiles.
+ */
+
+/** Connection profile of one SSH target. */
+export const SshProfileSchema = z.strictObject({
+  /** Host name or address of the target. */
+  host: z.string().min(1),
+  /** TCP port of the SSH service. */
+  port: z.number().int().min(1).max(65535).default(22),
+  /** Remote user name. */
+  user: z.string().min(1),
+  /** Pinned host key fingerprint, `SHA256:<base64 of the sha256 digest>`. */
+  hostKeyFingerprint: z.string().regex(/^SHA256:[A-Za-z0-9+/]{43}$/),
+  /**
+   * Limit of the connection establishment, in seconds.
+   *
+   * The limit covers connecting, the key exchange, and the authentication.
+   * A host behind Tailscale SSH authenticates interactively, so the window
+   * has to be long enough to complete that authentication.
+   */
+  connectTimeoutSec: z.number().int().positive().default(30),
+  /**
+   * Whether remote commands on this target run through `sudo -n`.
+   *
+   * The profile holds the privilege of the connection, and it is the only
+   * source of it: a command runs with the privilege of the connection, and
+   * no command asks for more or for less.
+   */
+  sudo: z.boolean().default(false),
+  /**
+   * Absolute path of the runner on the target.
+   *
+   * Defaults per privilege: `/usr/local/lib/offswamp/runner.py` (root-owned)
+   * on a privileged profile, `~/.local/lib/offswamp/runner.py` otherwise.
+   */
+  runnerPath: z.string().min(1).optional(),
+});
+
+export type SshProfile = z.infer<typeof SshProfileSchema>;
+
+export interface RemoteRunResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+}
+
+export class ExecFailure extends Error {
+  public readonly result: RemoteRunResult;
+
+  public constructor(message: string, result: RemoteRunResult) {
+    super(message);
+    this.name = "ExecFailure";
+    this.result = result;
+  }
+}
+
+/**
+ * Assert that a command succeeded.
+ *
+ * A non-zero exit is a failure unless the caller allows it explicitly.
+ */
+export function assertOk(
+  command: string,
+  result: RemoteRunResult,
+  okExitCodes?: number[] | "any",
+): void {
+  if (result.exitCode === null) {
+    throw new Error(`exec did not complete (timeout/kill): ${command}`);
+  }
+  if (okExitCodes === "any") return;
+  if (
+    result.exitCode !== 0 &&
+    !(okExitCodes ?? [0]).includes(result.exitCode)
+  ) {
+    throw new ExecFailure(
+      `command failed (exit ${result.exitCode})\nstderr: ${result.stderr.trim()}`,
+      result,
+    );
+  }
+}
+
+interface PooledConnection {
+  client: Client;
+  dead: boolean;
+  ready: Promise<void>;
+  /** Digest of the runner bytes this connection already verified. */
+  runnerDigest?: string;
+  /** Latest runner install attempt, settled either way. */
+  runnerInstall?: Promise<void>;
+}
+
+/** Pooled connections, one per target, keyed by user, host and port. */
+const connections = new Map<string, PooledConnection>();
+
+function poolKey(profile: SshProfile): string {
+  return `${profile.user}@${profile.host}:${profile.port}`;
+}
+
+function hostFingerprint(key: Buffer): string {
+  const digest = sha256(key, "base64");
+  return `SHA256:${digest.replace(/=+$/, "")}`;
+}
+
+/**
+ * Describe a failed connection attempt.
+ *
+ * A connection that times out usually means the host authenticates
+ * interactively and nobody answered, so the message names that case.
+ */
+function connectionError(profile: SshProfile, error: Error): Error {
+  const target = `${profile.user}@${profile.host}:${profile.port}`;
+  const timedOut =
+    ("level" in error && error.level === "client-timeout") ||
+    error.message.includes("Timed out while waiting for handshake");
+  if (timedOut) {
+    return new Error(
+      `SSH connection to ${target} did not complete within ${profile.connectTimeoutSec}s; the host may require interactive authentication`,
+      { cause: error },
+    );
+  }
+  return new Error(`SSH connection to ${target} failed: ${error.message}`, {
+    cause: error,
+  });
+}
+
+function connectionFor(profile: SshProfile): Promise<PooledConnection> {
+  const name = poolKey(profile);
+  const cached = connections.get(name);
+  if (cached !== undefined && !cached.dead) {
+    return cached.ready.then(() => cached);
+  }
+
+  const client = new Client();
+  const {
+    promise: ready,
+    resolve: resolveReady,
+    reject: rejectReady,
+  } = Promise.withResolvers<void>();
+  let settled = false;
+  const connection: PooledConnection = { client, dead: false, ready };
+
+  const invalidate = (error: Error): void => {
+    if (connection.dead) return;
+    connection.dead = true;
+    if (connections.get(name) === connection) connections.delete(name);
+    if (!settled) {
+      settled = true;
+      rejectReady(connectionError(profile, error));
+    }
+  };
+
+  client.once("ready", () => {
+    if (connection.dead) return;
+    settled = true;
+    resolveReady();
+  });
+  client.on("error", invalidate);
+  client.once("close", () => invalidate(new Error("SSH connection closed")));
+
+  const config: ConnectConfig = {
+    host: profile.host,
+    port: profile.port,
+    username: profile.user,
+    // Covers connecting, the key exchange, and the authentication.
+    readyTimeout: profile.connectTimeoutSec * 1000,
+    keepaliveInterval: 15_000,
+    keepaliveCountMax: 3,
+    algorithms: { serverHostKey: ["ssh-ed25519"] },
+    hostVerifier: (key: Buffer) =>
+      hostFingerprint(key) === profile.hostKeyFingerprint,
+  };
+
+  connections.set(name, connection);
+  try {
+    client.connect(config);
+  } catch (error) {
+    invalidate(error instanceof Error ? error : new Error(String(error)));
+  }
+  return ready.then(() => connection);
+}
+
+async function withConnection<T>(
+  profile: SshProfile,
+  operation: (connection: PooledConnection) => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const connection = await connectionFor(profile);
+    try {
+      return await operation(connection);
+    } catch (error) {
+      if (!connection.dead || attempt === 1) throw error;
+    }
+  }
+  throw new Error("SSH operation exhausted its retry");
+}
+
+function asBuffer(data: Buffer | string): Buffer {
+  return Buffer.isBuffer(data) ? data : Buffer.from(data);
+}
+
+/** One channel run: a constant command plus its stdin and output policy. */
+interface ChannelRun {
+  /** Constant command string sent to the channel. */
+  command: string;
+  /** Wall-clock limit of the run, in seconds. */
+  timeoutSec: number;
+  /** Combined stdout and stderr limit. */
+  maxBuffer: number;
+  /** UTF-8 payload forwarded to the remote command's stdin. */
+  stdin?: string;
+  /** Runner request bytes written before any stdin payload. */
+  requestPrefix?: Buffer;
+  /** Nonce of the runner result trailer on stderr. */
+  nonce?: string;
+}
+
+function executeOnConnection(
+  connection: PooledConnection,
+  run: ChannelRun,
+): Promise<RemoteRunResult> {
+  const { promise, resolve, reject } = Promise.withResolvers<RemoteRunResult>();
+  runChannel().then(resolve, reject);
+  return promise;
+
+  async function runChannel(): Promise<RemoteRunResult> {
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    let outputBytes = 0;
+    let exitCode: number | null = null;
+    let channel: ClientChannel | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    let settled = false;
+
+    const result = (): RemoteRunResult => ({
+      stdout: Buffer.concat(stdout).toString("utf8"),
+      stderr: Buffer.concat(stderr).toString("utf8"),
+      exitCode,
+    });
+
+    /** The first outcome settles the run; later ones are no-ops. */
+    const complete = (outcome: () => void): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      outcome();
+    };
+
+    const fail = (error: Error): void =>
+      complete(() => {
+        channel?.close();
+        reject(error);
+      });
+
+    const append = (target: Buffer[], data: Buffer | string): void => {
+      if (settled) return;
+      const chunk = asBuffer(data);
+      outputBytes += chunk.length;
+      if (outputBytes > run.maxBuffer) {
+        fail(new Error(`SSH output exceeded ${run.maxBuffer} bytes`));
+        return;
+      }
+      target.push(chunk);
+    };
+
+    if (run.timeoutSec > 0) {
+      timer = setTimeout(() => {
+        complete(() => {
+          channel?.close();
+          resolve({ ...result(), exitCode: null });
+        });
+      }, run.timeoutSec * 1000);
+    }
+
+    try {
+      const openedChannel = Promise.withResolvers<ClientChannel>();
+      connection.client.exec(run.command, (error, opened) => {
+        if (error !== undefined) openedChannel.reject(error);
+        else openedChannel.resolve(opened);
+      });
+      channel = await openedChannel.promise;
+      const ch = channel;
+      if (settled) {
+        // A timeout settled the run while the channel was opening.
+        ch.close();
+        return result();
+      }
+
+      ch.on("data", (data: Buffer | string) => append(stdout, data));
+      ch.stderr.on("data", (data: Buffer | string) => append(stderr, data));
+      ch.on("error", (error: Error) => {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          run.stdin !== undefined &&
+          (code === "EPIPE" || code === "ERR_STREAM_DESTROYED")
+        ) {
+          return;
+        }
+        fail(error);
+      });
+      ch.stderr.on("error", fail);
+      ch.on("exit" as string, (code: number | null, signal?: string) => {
+        exitCode = signal === undefined ? code : null;
+      });
+
+      const closed = Promise.withResolvers<void>();
+      ch.once("close" as string, (code: number | null, signal?: string) => {
+        // ssh2 replays the exit status with the close event: a host that
+        // answers within the same packet batch as the channel open delivers
+        // it before the exit listener above attached, so adopt it then.
+        if (
+          exitCode === null &&
+          signal === undefined &&
+          typeof code === "number"
+        ) {
+          exitCode = code;
+        }
+        closed.resolve();
+      });
+      if (run.requestPrefix !== undefined) ch.write(run.requestPrefix);
+      ch.end(run.stdin);
+      await closed.promise;
+      if (connection.dead) {
+        throw new Error("SSH connection closed before the command completed");
+      }
+      if (run.nonce === undefined) return result();
+      // The trailer, not the channel exit status, is the runner's answer.
+      return runnerChannelResult(run.nonce, stdout, stderr);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+/**
+ * Map one runner invocation to its result document.
+ *
+ * The trailer is located by nonce and stripped from the reported stderr;
+ * child output in front of it stays intact.
+ */
+function runnerChannelResult(
+  nonce: string,
+  stdout: Buffer[],
+  stderr: Buffer[],
+): RemoteRunResult {
+  const remoteStderr = Buffer.concat(stderr);
+  const outcome = parseRunnerTrailer(remoteStderr, nonce);
+  if (outcome === null) {
+    throw new Error(
+      "the remote runner did not report a result; it may be missing or " +
+        `outdated on the target. stderr: ${remoteStderr.toString("utf8").slice(-500)}`,
+    );
+  }
+  const { result, stderr: childStderr } = outcome;
+  if (result.v !== RUNNER_VERSION) {
+    throw new Error(
+      `remote runner protocol mismatch: target reports v${result.v}, ` +
+        `controller expects v${RUNNER_VERSION}. Reinstall the runner.`,
+    );
+  }
+  if (result.error !== undefined) {
+    throw new Error(`the remote runner rejected the request: ${result.error}`);
+  }
+  return {
+    stdout: Buffer.concat(stdout).toString("utf8"),
+    stderr: childStderr.toString("utf8"),
+    exitCode: result.exitCode,
+  };
+}
+
+/** Run one constant bootstrap command on a live connection. */
+function rawExec(
+  connection: PooledConnection,
+  command: string,
+  timeoutSec: number,
+): Promise<RemoteRunResult> {
+  return executeOnConnection(connection, {
+    command,
+    timeoutSec,
+    maxBuffer: 1024 * 1024,
+  });
+}
+
+/**
+ * Ensure the installed runner matches this repository's runner bytes.
+ *
+ * The digest check runs with the profile's privilege, so a privileged
+ * profile verifies a root-owned runner as root. A mismatch reinstalls the
+ * runner before the next command; installs are serialized per connection.
+ */
+async function ensureRunner(
+  connection: PooledConnection,
+  profile: SshProfile,
+): Promise<void> {
+  const digest = runnerSha256();
+  if (connection.runnerDigest === digest) return;
+  const verify = await rawExec(connection, runnerDigestCheck(profile), 60);
+  if (verify.exitCode === 0 && digestFromShaOutput(verify.stdout) === digest) {
+    connection.runnerDigest = digest;
+    return;
+  }
+  const attempt = (connection.runnerInstall ?? Promise.resolve()).then(() =>
+    installRunner(connection, profile, digest),
+  );
+  connection.runnerInstall = attempt.then(
+    () => undefined,
+    () => undefined,
+  );
+  await attempt;
+  connection.runnerDigest = digest;
+}
+
+/** Stage the runner bytes over SFTP and install them into place. */
+async function installRunner(
+  connection: PooledConnection,
+  profile: SshProfile,
+  digest: string,
+): Promise<void> {
+  const staging = runnerStagingPath(digest);
+  await writeSftpOnce(connection, staging, runnerBytes(), 60);
+  for (const command of runnerInstallCommands(profile, staging)) {
+    const result = await rawExec(connection, command, 60);
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `runner bootstrap failed on ${poolKey(profile)}: ${command} exited ` +
+          `${result.exitCode}: ${result.stderr.trim()}`,
+      );
+    }
+  }
+  const verify = await rawExec(connection, runnerDigestCheck(profile), 60);
+  if (verify.exitCode !== 0 || digestFromShaOutput(verify.stdout) !== digest) {
+    throw new Error(
+      `the runner install on ${poolKey(profile)} did not converge; ` +
+        `expected sha256 ${digest}`,
+    );
+  }
+}
+
+/**
+ * Run one step through the installed runner, optionally forwarding UTF-8
+ * stdin. The profile's privilege wraps the runner process.
+ */
+export async function exec(
+  profile: SshProfile,
+  step: SshStep & { stdin?: string },
+): Promise<RemoteRunResult> {
+  const { stdin, timeoutSec = stdin === undefined ? 300 : 120 } = step;
+  return withConnection(profile, async (connection) => {
+    await ensureRunner(connection, profile);
+    const { nonce, payload } = buildRunnerRequest(step, timeoutSec);
+    return executeOnConnection(connection, {
+      command: runnerInvocation(profile),
+      timeoutSec,
+      maxBuffer: (stdin === undefined ? 16 : 1) * 1024 * 1024,
+      stdin,
+      requestPrefix: payload,
+      nonce,
+    });
+  });
+}
+
+function writeSftpOnce(
+  connection: PooledConnection,
+  remotePath: string,
+  content: Buffer,
+  timeoutSec: number,
+): Promise<void> {
+  const { promise, resolve, reject } = Promise.withResolvers<void>();
+  const run = (): void => {
+    let sftp: SFTPWrapper | undefined;
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+
+    const finish = (error?: Error): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (sftp !== undefined) {
+        // The ssh2 runtime exposes end(); its current DefinitelyTyped surface omits it.
+        (sftp as SFTPWrapper & { end(): void }).end();
+      }
+      if (error !== undefined) reject(error);
+      else resolve();
+    };
+
+    if (timeoutSec > 0) {
+      timer = setTimeout(() => {
+        finish(new Error(`SFTP write timed out after ${timeoutSec}s`));
+      }, timeoutSec * 1000);
+    }
+
+    connection.client.sftp((error, session) => {
+      if (settled) {
+        if (session !== undefined) {
+          (session as SFTPWrapper & { end(): void }).end();
+        }
+        return;
+      }
+      if (error !== undefined) {
+        finish(error);
+        return;
+      }
+      sftp = session;
+      sftp.on("error", finish);
+      sftp.writeFile(
+        remotePath,
+        content,
+        { mode: 0o600, flag: "w" },
+        (writeError) => finish(writeError ?? undefined),
+      );
+    });
+  };
+  run();
+  return promise;
+}
+
+/**
+ * Write a file on the target host.
+ *
+ * The content is staged over SFTP in /tmp as the SSH user and then copied
+ * into place by a privileged `install` that carries the mode, owner, and
+ * group in one step, so the destination is owned by its declared owner from
+ * the moment it is created. The staging file is removed afterwards.
+ *
+ * The placement is not atomic: /tmp is a different filesystem than the
+ * destination, so a reader may observe a partially written file during the
+ * copy, and an interrupted copy leaves a truncated file until the next
+ * apply heals it. Nothing reads these files mid-apply; the reloads that
+ * consume them run after apply completes.
+ */
+export async function writeFile(
+  profile: SshProfile,
+  remotePath: string,
+  content: string,
+  {
+    mode,
+    owner,
+    group,
+    timeoutSec = 120,
+  }: {
+    mode?: string;
+    owner?: string;
+    group?: string;
+    timeoutSec?: number;
+  } = {},
+): Promise<void> {
+  const staging = `/tmp/lab-upload-${crypto.randomUUID().slice(0, 8)}`;
+  const data = Buffer.from(content, "utf8");
+  await withConnection(profile, (connection) =>
+    writeSftpOnce(connection, staging, data, timeoutSec),
+  );
+  const commands = [
+    [
+      "install",
+      "-m",
+      mode ?? "0600",
+      ...(owner === undefined ? [] : ["-o", owner]),
+      ...(group === undefined ? [] : ["-g", group]),
+      "--",
+      staging,
+      remotePath,
+    ],
+    // install copies rather than moves, and the staging content can carry
+    // secret values, so the staging file must not outlive the write.
+    ["rm", "-f", "--", staging],
+  ];
+  for (const argv of commands) {
+    const result = await exec(profile, { run: { argv }, timeoutSec });
+    assertOk(argv[0], result);
+  }
+}
+
+/**
+ * Verify that the target is reachable and that its host key still matches the
+ * pinned fingerprint. A mismatching host key fails the connection.
+ */
+export async function probeHost(profile: SshProfile): Promise<void> {
+  await connectionFor(profile);
+}
+
+/**
+ * Transport operations the `Ssh` model needs.
+ *
+ * The model depends on this interface, not on the ssh2 client, so the model
+ * can be exercised without a network and without the deployment configuration.
+ */
+export interface SshTransport {
+  /** Run one step on the target host with optional resolved stdin. */
+  exec: typeof exec;
+  /** Write a file on the target host, staged and moved into place. */
+  writeFile(
+    profile: SshProfile,
+    remotePath: string,
+    content: string,
+    options: {
+      mode?: string;
+      owner?: string;
+      group?: string;
+      timeoutSec?: number;
+    },
+  ): Promise<void>;
+  /** Verify that the target host is reachable and its host key is pinned. */
+  probe(profile: SshProfile): Promise<void>;
+}
+
+/** The transport backed by the ssh2 client. */
+export const nodeSshTransport: SshTransport = {
+  exec,
+  writeFile: (profile, remotePath, content, options) =>
+    writeFile(profile, remotePath, content, options),
+  probe: (profile) => probeHost(profile),
+};
